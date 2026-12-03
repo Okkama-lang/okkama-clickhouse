@@ -1,0 +1,6 @@
+inserted 2 rows
+1 Ada 1999/100 2026-01-01T00:00:00.25Z 1 -
+2 Grace 5 2026-01-01T00:00:00.25Z 0 gift
+first streamed: 0
+error: 60 UNKNOWN_TABLE
+refused: 0 stored; ClickHouseError.invalid_argument("column id: -1 does not fit UInt64")
