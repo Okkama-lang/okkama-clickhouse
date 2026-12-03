@@ -1,0 +1,104 @@
+module quickstart;
+
+import "pkg/clickhouse/src/clickhouse" take ClickHouse, Value, ClickHouseError, InsertFailed;
+import "os/environment" take Environment;
+import "io/stdout" take Stdout;
+import "time/clock" take Instant;
+import "time/duration" take Duration;
+
+async main() is int {
+    let env = Environment();
+    let out = Stdout();
+    // Credentials go in headers; https:// with ca: (PEM text) for TLS.
+    let db = ClickHouse(
+        url: env.text("OKKAMA_CLICKHOUSE_URL"),
+        user: env.text("OKKAMA_CLICKHOUSE_USER"),
+        password: env.text("OKKAMA_CLICKHOUSE_PASSWORD")
+    );
+
+    await db.execute("DROP TABLE IF EXISTS quickstart_orders");
+    await db.execute(
+        "CREATE TABLE quickstart_orders (id UInt64, customer String, total Decimal(18, 2), " +
+            "placed DateTime64(3, 'Europe/Berlin'), tags Array(String), note Nullable(String)) " +
+            "ENGINE = MergeTree ORDER BY id"
+    );
+
+    // Insert: each value is checked against its column's type before sending.
+    let placed = Instant(Duration(seconds: 1767225600.rat() + 250 / 1000));
+    let inserted = await db.insert(table: "quickstart_orders", rows: [
+        [
+            Value.integer(1),
+            Value.text("Ada"),
+            Value.decimal(1999 / 100),
+            Value.instant(placed),
+            Value.array([Value.text("new")]),
+            Value.nothing
+        ],
+        [
+            Value.integer(2),
+            Value.text("Grace"),
+            Value.decimal(5.rat()),
+            Value.instant(placed),
+            Value.array([]),
+            Value.text("gift")
+        ]
+    ]);
+    out.writeln("inserted ", inserted.rows(), " rows");
+
+    // Parameters fill {name:Type}; values never become query text.
+    let rows = await db.rows(
+        "SELECT id, customer, total, placed, tags, note FROM quickstart_orders " +
+            "WHERE total > {min:Decimal(18, 2)} ORDER BY id",
+        ["min": Value.decimal(1 / 100)]
+    );
+    for rows -> row {
+        let note = if row.absent("note"): "-" else: row.text("note");
+        out.writeln(
+            row.int("id"),
+            " ",
+            row.text("customer"),
+            " ",
+            row.rat("total"),
+            " ",
+            row.instant("placed"),
+            " ",
+            row.field("tags").items().size(),
+            " ",
+            note
+        );
+    }
+
+    // A stream holds one chunk at a time, whatever the size of the result.
+    let stream = await db.stream("SELECT number FROM numbers(1000000)");
+    let first = await stream.next();
+    out.writeln("first streamed: ", (first else panic "empty").int("number"));
+    stream.close();
+
+    // Typed errors: ClickHouse's code and name, and what an insert stored.
+    let error = try {
+        await db.rows("SELECT * FROM quickstart_missing");
+        "none";
+    }
+    catch ClickHouseError.server(code, name, _, _) {
+        code.string() + " " + name;
+    };
+    out.writeln("error: ", error);
+    let refused = try {
+        await db.insert(table: "quickstart_orders", rows: [[
+            Value.integer(-1),
+            Value.text("x"),
+            Value.decimal(1 / 1000),
+            Value.instant(placed),
+            Value.array([]),
+            Value.nothing
+        ]]);
+        "stored";
+    }
+    catch InsertFailed.not_inserted(committed, cause) {
+        committed.string() + " stored; " + cause.text();
+    };
+    out.writeln("refused: ", refused);
+
+    await db.execute("DROP TABLE quickstart_orders");
+    0;
+}
