@@ -300,10 +300,13 @@ or `body_idle`), and `connect_timeout` bounds connecting (`connect_failed`). Pas
 **Cancellation.** Locally: close the stream, let it leave its scope, or cancel the task that
 awaits; the connection is dropped. For a `SELECT` the server then cancels the query too
 (`cancel_http_readonly_queries_on_client_close=1`; reads also ask for a progress header each
-second, which is how the server notices the dropped connection while it computes). A write
-(`INSERT ... SELECT`, `ALTER`, ...) keeps running on the server after the client is gone; stop it
-with `kill(query_id)`, and see it with `running(query_id)`. The live suite checks both in
-`system.processes`.
+second, which is how the server notices the dropped connection while it computes). ClickHouse
+26.8 also stops a write (`INSERT ... SELECT`, `ALTER`, ...) when it notices that the connection
+closed, but a proxy or port forwarder between client and server may keep the server's side open
+(Docker Desktop's port forwarding does), and then the statement runs on; a write stopped midway
+may have done part of its work. `kill(query_id)` stops a statement for certain (the waiting
+client then gets `server(394, "QUERY_WAS_CANCELLED", ...)`), and `running(query_id)` shows
+whether it still runs. The live suite checks these in `system.processes`.
 
 **Errors.** Everything except `InsertFailed` is `ClickHouseError`:
 
@@ -313,7 +316,7 @@ with `kill(query_id)`, and see it with `running(query_id)`. The live suite check
 | `invalid_argument(message)` | no | a parameter, setting or value refused before sending |
 | `connect_failed(message)` | no | refused, unreachable, DNS, connect timeout, TLS handshake or certificate |
 | `server(code, name, message, query_id)` | yes | a ClickHouse exception: `60 UNKNOWN_TABLE`, `62 SYNTAX_ERROR`, `516 AUTHENTICATION_FAILED`, `159 TIMEOUT_EXCEEDED`, ... |
-| `timeout(phase, query_id)` | **unknown** | no answer in time; for a `SELECT` the server cancels it, a write may still run |
+| `timeout(phase, query_id)` | **unknown** | no answer in time; the connection is dropped (see Cancellation) |
 | `disconnected(message, query_id)` | **unknown** | the connection broke after sending |
 | `protocol(message)` | yes | an answer the package cannot read: a `FORMAT` clause in the statement, a result cut inside a row |
 | `unsupported_type(column, type)` | yes | a result column of a type in no row of the mapping |
@@ -334,7 +337,7 @@ with `kill(query_id)`, and see it with `running(query_id)`. The live suite check
 - Without `compression` the client sends `Accept-Encoding: identity`: the HTTP client of Okkama
   0.7.2 caps decoded bodies at its body limit even when they are streamed (Okkama #1297).
 - Decoding is pure Okkama: about 0.5 million rows of three columns a second on an Apple M-series
-  machine, a third of that under x86_64 emulation.
+  machine.
 
 ## Security
 
@@ -365,7 +368,7 @@ Live suites in `tests/` run against a real server:
 | `types` | every supported type at its edges through insert and select, compared exactly and in the server's own `toString`; parameters of every kind, an injection-looking string returned verbatim; values the server computes |
 | `streaming` | three tasks sharing one client; 2 million rows streamed and an insert of 500 000 generated rows in 5 batches, both under `--max-memory 96M` (holding 500 000 such rows at once exceeds that budget); `batch_bytes`; `max_bytes`; compressed answers |
 | `errors` | exception code and name, a mid-stream exception after its rows, wrong password not echoed, unreachable servers, refusals before sending, `InsertFailed.not_inserted` with the committed count, an `uncertain` insert that the server then completes |
-| `cancel` | closing a stream and cancelling a task stop a `SELECT` on the server; a cancelled write keeps running until `kill`; client and server timeouts (all observed in `system.processes`) |
+| `cancel` | closing a stream and cancelling a task stop a `SELECT` on the server; `kill` stops a write in flight; a write whose task was cancelled is gone after `kill`; client and server timeouts (all observed in `system.processes`) |
 | `tls` | HTTPS with the test CA; another CA and another host name refused |
 
 Run everything from a clean checkout (Docker, OpenSSL and `curl` needed):

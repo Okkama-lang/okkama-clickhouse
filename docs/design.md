@@ -60,7 +60,10 @@ ClickHouse cancels a read-only HTTP query when the client goes away
 query that computes without output (`count()` over a large table) kept running after the client
 closed. Reads therefore ask for `send_progress_in_http_headers` once a second, which gives the
 server something to write. The client's header limit grows with the timeout so that those
-headers fit. Writes are not cancelled by a dropped connection, so `kill(query_id)` is explicit.
+headers fit. A write is stopped too when the server sees the connection close, but a port
+forwarder may hide the close (on macOS, Docker Desktop's forwarding kept a cancelled
+`INSERT ... SELECT` running, while the same cancellation from inside the container's network
+stopped it). `kill(query_id)` is the explicit, certain stop.
 
 ## Inserts and uncertain outcomes
 

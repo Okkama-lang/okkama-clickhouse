@@ -2,7 +2,7 @@ module cancel;
 
 // Live: stopping statements. Local stops (closing a stream, cancelling the
 // awaiting task, a client timeout) drop the connection, which ends a SELECT
-// on the server; a write keeps running there until ClickHouse.kill stops it.
+// on the server; ClickHouse.kill stops any statement for certain.
 // system.processes tells which.
 
 import "pkg/clickhouse/src/clickhouse" take ClickHouse, ClickHouseError;
@@ -104,18 +104,33 @@ async test "cancelling the waiting task stops a SELECT on the server" {
     test.ok(await processes.gone(id));
 }
 
-async test "a cancelled write keeps running until it is killed" {
+async test "kill stops a write in flight; a cancelled write is gone once killed" {
     let db = TestServer().client();
     await db.execute("DROP TABLE IF EXISTS okkama_sink");
     await db.execute("CREATE TABLE okkama_sink (n UInt64) ENGINE = Null");
     let processes = Processes(db: db);
-    let id = "okkama-cancel-write-" + SystemClock()
-        .instant()
-        .unix_duration()
-        .nanoseconds()
-        .string();
-    let task = spawn Victim().write(id);
-    test.ok(await processes.appears(id));
+    let stamp = SystemClock().instant().unix_duration().nanoseconds().string();
+    // The client still waits; another client kills the statement.
+    let killed_id = "okkama-kill-write-" + stamp;
+    let waiting = spawn Victim().write(killed_id);
+    test.ok(await processes.appears(killed_id));
+    test.ok(await db.kill(killed_id));
+    test.ok(await processes.gone(killed_id));
+    let outcome = try {
+        await waiting;
+        "finished";
+    }
+    catch ClickHouseError.server(_, name, _, _) {
+        name;
+    };
+    test.is(outcome, "QUERY_WAS_CANCELLED");
+    test.ok(!(await db.kill(killed_id)));
+    // Local cancellation drops the connection. Whether the server notices
+    // depends on what is between them (a port-forwarding proxy may keep its
+    // side open); kill makes sure either way.
+    let dropped_id = "okkama-drop-write-" + stamp;
+    let task = spawn Victim().write(dropped_id);
+    test.ok(await processes.appears(dropped_id));
     task.cancel();
     try {
         await task;
@@ -123,11 +138,8 @@ async test "a cancelled write keeps running until it is killed" {
     catch failure is Cancelled {
         0;
     };
-    // Local cancellation only dropped the connection.
-    test.ok(await processes.stays(id));
-    test.ok(await db.kill(id));
-    test.ok(await processes.gone(id));
-    test.ok(!(await db.kill(id)));
+    await db.kill(dropped_id);
+    test.ok(await processes.gone(dropped_id));
     await db.execute("DROP TABLE okkama_sink");
 }
 
