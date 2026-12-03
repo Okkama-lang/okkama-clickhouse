@@ -1,0 +1,162 @@
+module cancel;
+
+// Live: stopping statements. Local stops (closing a stream, cancelling the
+// awaiting task, a client timeout) drop the connection, which ends a SELECT
+// on the server; a write keeps running there until ClickHouse.kill stops it.
+// system.processes tells which.
+
+import "pkg/clickhouse/src/clickhouse" take ClickHouse, ClickHouseError, Value;
+import "support" take TestServer;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+
+// Polls system.processes.
+object Processes {
+    has db is ClickHouse;
+
+    // Asks db.
+    Processes(:db);
+
+    // Whether query_id shows up within ten seconds.
+    async appears(query_id is string) is bool {
+        for 0..100 -> _ {
+            if await db.running(query_id) {
+                return true;
+            }
+            await SystemClock().wait(Duration(seconds: 1 / 10));
+        }
+        false;
+    }
+
+    // Whether query_id is gone within ten seconds.
+    async gone(query_id is string) is bool {
+        for 0..100 -> _ {
+            if !(await db.running(query_id)) {
+                return true;
+            }
+            await SystemClock().wait(Duration(seconds: 1 / 10));
+        }
+        false;
+    }
+
+    // Whether query_id is still running after a second.
+    async stays(query_id is string) is bool {
+        await SystemClock().wait(Duration(seconds: 1.rat()));
+        await db.running(query_id);
+    }
+}
+
+// Runs one statement on its own client, to be cancelled.
+object Victim {
+    Victim();
+
+    // A SELECT that never ends on its own.
+    async select(query_id is string) is int {
+        let rows = await TestServer().client().rows(
+            sql: "SELECT count() AS c FROM system.numbers",
+            query_id: query_id
+        );
+        rows.size();
+    }
+
+    // A write that takes minutes.
+    async write(query_id is string) is int {
+        let done = await TestServer().client().execute(
+            sql: "INSERT INTO okkama_sink SELECT number FROM system.numbers WHERE sleepEachRow(0.001) = 0 LIMIT 1000000",
+            settings: ["max_block_size": "100", "max_execution_time": "0"],
+            query_id: query_id
+        );
+        done.written_rows();
+    }
+}
+
+async test "closing a stream stops its SELECT on the server" {
+    let db = TestServer().client();
+    let processes = Processes(db: db);
+    let id = "okkama-cancel-close-" + SystemClock()
+        .instant()
+        .unix_duration()
+        .nanoseconds()
+        .string();
+    let stream = await db.stream(sql: "SELECT number FROM system.numbers", query_id: id);
+    let first = await stream.next();
+    test.ok(first != Maybe.none);
+    test.ok(await processes.appears(id));
+    stream.close();
+    test.ok(await processes.gone(id));
+}
+
+async test "cancelling the waiting task stops a SELECT on the server" {
+    let processes = Processes(db: TestServer().client());
+    let id = "okkama-cancel-task-" + SystemClock().instant().unix_duration().nanoseconds().string();
+    let task = spawn Victim().select(id);
+    test.ok(await processes.appears(id));
+    task.cancel();
+    let outcome = try {
+        await task;
+        "finished";
+    }
+    catch failure is Cancelled {
+        "cancelled";
+    };
+    test.is(outcome, "cancelled");
+    test.ok(await processes.gone(id));
+}
+
+async test "a cancelled write keeps running until it is killed" {
+    let db = TestServer().client();
+    await db.execute("DROP TABLE IF EXISTS okkama_sink");
+    await db.execute("CREATE TABLE okkama_sink (n UInt64) ENGINE = Null");
+    let processes = Processes(db: db);
+    let id = "okkama-cancel-write-" + SystemClock()
+        .instant()
+        .unix_duration()
+        .nanoseconds()
+        .string();
+    let task = spawn Victim().write(id);
+    test.ok(await processes.appears(id));
+    task.cancel();
+    try {
+        await task;
+    }
+    catch failure is Cancelled {
+        0;
+    };
+    // Local cancellation only dropped the connection.
+    test.ok(await processes.stays(id));
+    test.ok(await db.kill(id));
+    test.ok(await processes.gone(id));
+    test.ok(!(await db.kill(id)));
+    await db.execute("DROP TABLE okkama_sink");
+}
+
+async test "a client timeout is typed; the server's own limit too" {
+    let short = TestServer().client(timeout: Duration(seconds: 1.rat()));
+    let processes = Processes(db: TestServer().client());
+    let id = "okkama-timeout-" + SystemClock().instant().unix_duration().nanoseconds().string();
+    let local = try {
+        await short.rows(
+            sql: "SELECT count() AS c FROM system.numbers",
+            settings: ["max_execution_time": "0"],
+            query_id: id
+        );
+        "finished";
+    }
+    catch ClickHouseError.timeout(phase, query_id) {
+        phase + " " + (query_id == id).string();
+    };
+    test.is(local, "headers true");
+    test.ok(await processes.gone(id));
+    let server = try {
+        await short.rows("SELECT count() AS c FROM system.numbers");
+        "finished";
+    }
+    catch ClickHouseError.server(code, name, _, _) {
+        code.string() + " " + name;
+    };
+    test.is(server, "159 TIMEOUT_EXCEEDED");
+}
+
+main() is int {
+    0;
+}

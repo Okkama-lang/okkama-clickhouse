@@ -38,11 +38,13 @@ import "random/source" take SecureRandom;
 import "net/ip" take IpAddress;
 import "net/failure" take NetworkFailure, NetworkOperation;
 import "net/tls" take TlsFailure, TlsPhase;
-import "crypto/x509/trust" take PemTrustStore, SystemTrustStore, TrustStore;
+import "crypto/x509/trust" take PemTrustStore, SystemTrustStore, TrustStore,
+    CertificateVerificationFailed;
 import "http/client" take HttpClient, HttpTimeout, ClientClosed, HttpStaleConnection;
 import "http/client_policy" take ClientTimeouts, HttpLimits;
-import "http/endpoint" take AllEndpoints;
-import "http/message" take Request;
+import "http/endpoint" take AllEndpoints, EndpointDenied;
+import "net/dns" take UnknownHost, DnsFailure;
+import "http/message" take Request, InvalidHttpMessage;
 import "http/method" take Method;
 import "http/header" take Headers, Header;
 import "http/body" take BytesBody, BodyReading;
@@ -397,7 +399,7 @@ hidden object TypeText {
     hidden spaces(at is Cell<int>) is void {
         loop {
             let c = characters[at.value()] else '.';
-            last if c != ' ';
+            last if c != ' ' && c != '\n' && c != '\t' && c != '\r';
             at.replace(at.value() + 1);
         }
     }
@@ -1386,6 +1388,7 @@ hidden object ParameterText {
             case Value.bytes(b): self.escaped_bytes(b, false);
             case Value.date(d): d.string();
             case Value.uuid(u): u.string();
+            case Value.instant(i): DecimalText(number: i.unix_duration()::Span::seconds).string();
             case _: self.quoted();
         };
     }
@@ -1487,7 +1490,7 @@ hidden object ParameterText {
             ParameterText(
                 value: Value.instant(Instant(Duration(seconds: 1704164645.rat() + 1 / 1000)))
             ).string(),
-            "'1704164645.001'"
+            "1704164645.001"
         );
         test.is(
             ParameterText(
@@ -1963,6 +1966,8 @@ hidden object StreamState {
     has finished is bool = false;
     has failure is Maybe<ClickHouseError> = Maybe<ClickHouseError>.none;
     has received is int = 0;
+    has excepted is bool = false;
+    has severed is bool = false;
     has row_limit is int;
     has total_limit is int;
     has query_id is string;
@@ -1992,6 +1997,27 @@ hidden object StreamState {
     // How the result failed after its rows, if it did.
     failure() is Maybe<ClickHouseError> {
         failure;
+    }
+
+    // Whether the server's exception block began.
+    excepted() is bool {
+        excepted;
+    }
+
+    // Whether the connection broke after the exception block began.
+    severed() is bool {
+        severed;
+    }
+
+    // The same state, its rows handed out.
+    drained() is ^StreamState {
+        let empty is @Row = [];
+        ^rows = empty;
+    }
+
+    // The same state, the connection gone after the exception block began.
+    cut() is ^StreamState {
+        ^severed = true;
     }
 
     // How many bytes the next read should at least ask for.
@@ -2078,6 +2104,7 @@ hidden object StreamState {
         confirm marked >= 0 || rest.size() <= row_limit
             else throw ClickHouseError.too_large(row_limit);
         ^received = total;
+        ^excepted = marked >= 0;
         ^headed = now_headed;
         ^shapes = now_shapes;
         ^columns = now_columns;
@@ -2334,20 +2361,68 @@ object RowStream {
     // Reads at least what the state wants (doubling for a large row), feeds it.
     hidden async fill() is void {
         let current = state.value();
-        let chunk = await Guarded(origin: self.gathered([], current.wanted()), query_id: query_id)
-            .outcome();
         position.replace(0);
-        state.replace(current.fed(chunk));
+        if current.severed() {
+            // The connection broke after the server's exception block: the
+            // exception is the end of the result.
+            state.replace(current.fed([]));
+            return;
+        }
+        let got = await self.gathered([], current.wanted());
+        let fed = if got.bytes().size() > 0 || got.failure() == Maybe<ClickHouseError>.none {
+            current.fed(got.bytes());
+        }
+        else {
+            current.drained();
+        };
+        match got.failure() {
+            case Maybe.some(failure) {
+                if fed.excepted() {
+                    state.replace(fed.cut());
+                }
+                else {
+                    state.replace(fed.drained());
+                    throw failure;
+                }
+            }
+            case Maybe.none {
+                state.replace(fed);
+            }
+        }
     }
 
-    hidden async gathered(collected is @byte, wanted is int) is @byte {
-        let more = await reading.bytes(wanted - collected.size());
+    // At least wanted bytes, or fewer at the end or at a failure; the bytes
+    // read before a failure are kept with it.
+    hidden async gathered(collected is @byte, wanted is int) is Gathered {
+        let more = try {
+            await Guarded(origin: reading.bytes(wanted - collected.size()), query_id: query_id)
+                .outcome();
+        }
+        catch failure is ClickHouseError {
+            return Gathered(bytes: collected, failure: Maybe.some(failure));
+        };
         if more.size() == 0 || collected.size() + more.size() >= wanted {
-            collected + more;
+            Gathered(bytes: collected + more, failure: Maybe<ClickHouseError>.none);
         }
         else {
             await self.gathered(collected + more, wanted);
         }
+    }
+}
+
+// Bytes read for a stream, and the failure that stopped the reading.
+hidden object Gathered {
+    has bytes is @byte;
+    has failure is Maybe<ClickHouseError>;
+
+    Gathered(:bytes, :failure);
+
+    bytes() is @byte {
+        bytes;
+    }
+
+    failure() is Maybe<ClickHouseError> {
+        failure;
     }
 }
 
@@ -2390,6 +2465,12 @@ hidden object Guarded<T> {
         catch failure is HttpStaleConnection {
             throw ClickHouseError.disconnected("the connection closed before the answer", query_id);
         }
+        catch failure is InvalidHttpMessage {
+            throw ClickHouseError.disconnected("the answer broke off: " + failure.text(), query_id);
+        }
+        catch failure is UnknownHost, DnsFailure, EndpointDenied, CertificateVerificationFailed {
+            throw ClickHouseError.connect_failed(failure.text());
+        }
     }
 }
 
@@ -2399,8 +2480,8 @@ hidden object Guarded<T> {
 // `url` is `http://host:8123` or `https://host:8443` (a path prefix is kept);
 // `ca` is the PEM of the CA that signed the server's certificate, empty for
 // the system's roots. `timeout` bounds a statement: it is sent as
-// `max_execution_time` and, with 10 seconds of grace, bounds the wait for the
-// answer and every pause in it. `settings` go with every statement;
+// `max_execution_time` and, with a grace of the same length up to 10 seconds,
+// bounds the wait for the answer and every pause in it. `settings` go with every statement;
 // `compression` asks for gzip answers. A row of a result may be at most
 // `max_row_bytes` long.
 object ClickHouse {
@@ -2467,7 +2548,7 @@ object ClickHouse {
                 throw ClickHouseError.invalid_config("ca is not a PEM certificate");
             };
         };
-        let grace = Duration(seconds: span + 10.rat());
+        let grace = Duration(seconds: span + (if span < 10.rat(): span else: 10.rat()));
         let path = parts::Parts::path;
         base = if path.ends_with("/"): parts else: parts.path_replaced(path + "/");
         self.user = user;
@@ -2480,7 +2561,13 @@ object ClickHouse {
         http = HttpClient(
             trust: trust,
             endpoints: AllEndpoints(),
-            limits: HttpLimits(header_bytes: 65536, line_bytes: 16384, body_bytes: 16777216),
+            // Room for one progress header (under 512 bytes) a second while
+            // the client waits for the answer.
+            limits: HttpLimits(
+                header_bytes: 65536 + 512 * (grace::Span::seconds.int() + 1),
+                line_bytes: 16384,
+                body_bytes: 1099511627776
+            ),
             timeouts: ClientTimeouts(connection: connect_timeout, headers: grace, body_idle: grace),
             connections: connections
         );
@@ -2557,7 +2644,8 @@ object ClickHouse {
         columns is @string = [],
         database is string = "",
         batch_rows is int = 100000,
-        batch_bytes is int = 16777216
+        batch_bytes is int = 16777216,
+        settings is %string:string = [:]
     ) is Inserted {
         await self.insert(
             table: table,
@@ -2565,7 +2653,8 @@ object ClickHouse {
             columns: columns,
             database: database,
             batch_rows: batch_rows,
-            batch_bytes: batch_bytes
+            batch_bytes: batch_bytes,
+            settings: settings
         );
     }
 
@@ -2577,12 +2666,55 @@ object ClickHouse {
         columns is @string = [],
         database is string = "",
         batch_rows is int = 100000,
-        batch_bytes is int = 16777216
+        batch_bytes is int = 16777216,
+        settings is %string:string = [:]
     ) is Inserted {
-        confirm batch_rows > 0 && batch_bytes > 0
-            else throw ClickHouseError.invalid_argument(
-                "batch_rows and batch_bytes must be positive"
-            );
+        let plan = try {
+            confirm batch_rows > 0 && batch_bytes > 0
+                else throw ClickHouseError.invalid_argument(
+                    "batch_rows and batch_bytes must be positive"
+                );
+            await self.planned(table, columns, database);
+        }
+        catch failure is ClickHouseError {
+            throw InsertFailed.not_inserted(0, failure);
+        };
+        let sql = plan.sql();
+        let shapes = plan.shapes();
+        let chosen = plan.columns();
+        let insert_id = self.identified("");
+        let committed = Atomic(0);
+        let batches = Atomic(0);
+        loop {
+            let batch = try {
+                await InsertBatch(
+                    source: rows,
+                    shapes: shapes,
+                    columns: chosen,
+                    max_rows: batch_rows,
+                    max_bytes: batch_bytes
+                ).filled();
+            }
+            catch failure is ClickHouseError {
+                throw InsertFailed.not_inserted(committed.value(), failure);
+            };
+            last if batch.rows() == 0;
+            let id = insert_id + "-" + (batches.value() + 1).string();
+            try {
+                await self.execute_insert(sql, batch.bytes(), id, settings);
+            }
+            catch failure is ClickHouseError {
+                throw self.insert_failure(failure, committed.value(), batch.rows(), id);
+            }
+            committed.replace(committed.value() + batch.rows());
+            batches.replace(batches.value() + 1);
+            last if batch.ended();
+        }
+        Inserted(insert_id: insert_id, rows: committed.value(), batches: batches.value());
+    }
+
+    // The INSERT statement and the column shapes for table, from DESCRIBE.
+    hidden async planned(table is string, columns is @string, database is string) is InsertPlan {
         let target = Identifier(name: if database == "": self.database else: database).string() +
             "." + Identifier(name: table).string();
         let described = await self.rows("DESCRIBE TABLE " + target);
@@ -2607,35 +2739,7 @@ object ClickHouse {
         let sql = "INSERT INTO " + target + " (" + chosen.map() -> name {
             Identifier(name: name).string();
         }.join(", ") + ") FORMAT RowBinary";
-        let insert_id = self.identified("");
-        let committed = Atomic(0);
-        let batches = Atomic(0);
-        loop {
-            let batch = try {
-                await InsertBatch(
-                    source: rows,
-                    shapes: shapes,
-                    columns: chosen,
-                    max_rows: batch_rows,
-                    max_bytes: batch_bytes
-                ).filled();
-            }
-            catch failure is ClickHouseError {
-                throw InsertFailed.not_inserted(committed.value(), failure);
-            };
-            last if batch.rows() == 0;
-            let id = insert_id + "-" + (batches.value() + 1).string();
-            try {
-                await self.execute_insert(sql, batch.bytes(), id);
-            }
-            catch failure is ClickHouseError {
-                throw self.insert_failure(failure, committed.value(), batch.rows(), id);
-            }
-            committed.replace(committed.value() + batch.rows());
-            batches.replace(batches.value() + 1);
-            last if batch.ended();
-        }
-        Inserted(insert_id: insert_id, rows: committed.value(), batches: batches.value());
+        InsertPlan(sql: sql, shapes: shapes, columns: chosen);
     }
 
     // Stops query_id on the server (KILL QUERY ... SYNC); whether it was
@@ -2710,12 +2814,17 @@ object ClickHouse {
         stream;
     }
 
-    hidden async execute_insert(sql is string, data is @byte, query_id is string) is void {
+    hidden async execute_insert(
+        sql is string,
+        data is @byte,
+        query_id is string,
+        settings is %string:string
+    ) is void {
         let page = await self.sent(
             sql: sql,
             data: Maybe.some(data),
             parameters: [:],
-            settings: [:],
+            settings: settings,
             query_id: query_id,
             extra: [QueryParameter(name: "insert_deduplication_token", value: query_id)]
         );
@@ -2779,7 +2888,11 @@ object ClickHouse {
         let framing is @QueryParameter = if reading {
             [
                 QueryParameter(name: "default_format", value: "RowBinaryWithNamesAndTypes"),
-                QueryParameter(name: "cancel_http_readonly_queries_on_client_close", value: "1")
+                QueryParameter(name: "cancel_http_readonly_queries_on_client_close", value: "1"),
+                // A progress header each second lets the server notice a
+                // dropped connection while a SELECT computes without output.
+                QueryParameter(name: "send_progress_in_http_headers", value: "1"),
+                QueryParameter(name: "http_headers_progress_interval_ms", value: "1000")
             ];
         }
         else {
@@ -2794,12 +2907,9 @@ object ClickHouse {
         else {
             [QueryParameter(name: "max_execution_time", value: seconds.string())];
         };
-        let packing is @QueryParameter = if compression {
-            [QueryParameter(name: "enable_http_compression", value: "1")];
-        }
-        else {
-            [];
-        };
+        let packing = [
+            QueryParameter(name: "enable_http_compression", value: if compression: "1" else: "0")
+        ];
         let chosen = merged.keys().map() -> name {
             QueryParameter(name: name, value: merged[name]);
         };
@@ -2812,9 +2922,16 @@ object ClickHouse {
         let url = base.query_appended(
             QueryParameters(fixed + framing + extra + limits + packing + chosen + values)
         ).string();
-        let headers = Headers(
+        // Without compression the client must not offer it: its decoder caps
+        // a decoded body, streamed or not, at the client's body limit.
+        let credentials = [
             Header(name: "X-ClickHouse-User", value: user),
             Header(name: "X-ClickHouse-Key", value: password)
+        ];
+        let headers = Headers(
+            entries: if compression: credentials else: credentials + [
+                Header(name: "Accept-Encoding", value: "identity")
+            ]
         );
         let body = match data {
             case Maybe.some(bytes): BytesBody(bytes: bytes);
@@ -2825,12 +2942,36 @@ object ClickHouse {
         };
         let request = Request(url: url, method: Method.post, content: body, headers: headers);
         let page = await Guarded(origin: http.response(request), query_id: query_id).outcome();
-        if page::Head::code != 200 {
-            let text = await Guarded(origin: page.text(), query_id: query_id).outcome();
+        // With progress headers the status is sent early; an exception
+        // before the first row then comes as a 200 with an exception code.
+        let excepted = page::Head::headers.maybe("X-ClickHouse-Exception-Code").int() !=
+            Maybe<int>.none;
+        if page::Head::code != 200 || excepted {
+            let reading = page.reading();
+            defer reading.close();
+            let text = await Guarded(
+                origin: self.excerpt(reading, Utf8Encoded("").bytes()),
+                query_id: query_id
+            ).outcome();
             let code = page::Head::headers.maybe("X-ClickHouse-Exception-Code").int();
             throw ServerText(text: text, code: code, query_id: query_id).error();
         }
         page;
+    }
+
+    // The first megabyte of a body as text, for an exception.
+    hidden async excerpt(reading is BodyReading, collected is @byte) is string {
+        let more = await reading.bytes(65536);
+        if more.size() == 0 || collected.size() + more.size() >= 1048576 {
+            let all = collected + more;
+            return try {
+                ByteRange(source: all, start: 0, end: all.size()).text();
+            }
+            catch failure is InvalidUtf8 {
+                "an answer that is not UTF-8";
+            };
+        }
+        await self.excerpt(reading, collected + more);
     }
 
     // Reads a body to its end. With wait_end_of_query the status already
@@ -2916,6 +3057,27 @@ hidden object InsertBatch {
         (0..values.size()).reduce(empty) -> all, k {
             all + RowBinaryWriting(column: columns[k]).bytes(shapes[k], values[k]);
         };
+    }
+}
+
+// The INSERT of an insert and the shapes of its columns.
+hidden object InsertPlan {
+    has sql is string;
+    has shapes is @Shape;
+    has columns is @string;
+
+    InsertPlan(:sql, :shapes, :columns);
+
+    sql() is string {
+        sql;
+    }
+
+    shapes() is @Shape {
+        shapes;
+    }
+
+    columns() is @string {
+        columns;
     }
 }
 

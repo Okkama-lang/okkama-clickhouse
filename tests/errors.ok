@@ -1,0 +1,305 @@
+module errors;
+
+// Live: what each kind of failure throws, and that no message carries the
+// password.
+
+import "pkg/clickhouse/src/clickhouse" take ClickHouse, ClickHouseError, InsertFailed, Value;
+import "support" take TestServer;
+import "async/atomic" take Atomic;
+import "time/duration" take Duration;
+import "time/clock" take SystemClock;
+
+// Runs a statement and answers the ClickHouseError it threw, if any.
+object Outcome {
+    has db is ClickHouse;
+
+    // Statements on db.
+    Outcome(:db);
+
+    // The error of rows(sql), or none.
+    async rows(sql is string) is Maybe<ClickHouseError> {
+        try {
+            await db.rows(sql);
+            Maybe<ClickHouseError>.none;
+        }
+        catch failure is ClickHouseError {
+            Maybe.some(failure);
+        };
+    }
+
+    // How many rows came before the error of a stream, and the error.
+    async streamed(sql is string) is Streamed {
+        let count = Atomic(0);
+        try {
+            let stream = await db.stream(sql);
+            for await stream -> row {
+                count.replace(count.value() + 1);
+            }
+            Streamed(rows: count.value(), failure: Maybe<ClickHouseError>.none);
+        }
+        catch failure is ClickHouseError {
+            Streamed(rows: count.value(), failure: Maybe.some(failure));
+        };
+    }
+
+    // The error of an insert, or none.
+    async inserted(table is string, rows is @@Value, batch_rows is int) is Maybe<InsertFailed> {
+        try {
+            await db.insert(table: table, rows: rows, batch_rows: batch_rows);
+            Maybe<InsertFailed>.none;
+        }
+        catch failure is InsertFailed {
+            Maybe.some(failure);
+        };
+    }
+}
+
+// Rows of a stream before its failure.
+object Streamed {
+    has rows is int;
+    has failure is Maybe<ClickHouseError>;
+
+    // rows, then failure.
+    Streamed(:rows, :failure);
+
+    // The rows before the failure.
+    rows() is int {
+        rows;
+    }
+
+    // The failure, if any.
+    failure() is Maybe<ClickHouseError> {
+        failure;
+    }
+}
+
+// The name of a server error, "" for any other.
+object ServerName {
+    has failure is Maybe<ClickHouseError>;
+
+    // Of failure.
+    ServerName(:failure);
+
+    // The ClickHouse exception name.
+    string() is string {
+        match failure {
+            case Maybe.some(ClickHouseError.server(_, name, _, _)): name;
+            case _: "";
+        };
+    }
+}
+
+async test "server exceptions come with code and name" {
+    let outcome = Outcome(db: TestServer().client());
+    test.is(
+        ServerName(failure: await outcome.rows("SELECT * FROM okkama_nowhere")).string(),
+        "UNKNOWN_TABLE"
+    );
+    test.is(ServerName(failure: await outcome.rows("SELEC 1")).string(), "SYNTAX_ERROR");
+    let caught = try {
+        await TestServer().client().rows(
+            sql: "SELECT * FROM okkama_nowhere",
+            query_id: "okkama-known-id"
+        );
+        "";
+    }
+    catch ClickHouseError.server(code, _, _, id) {
+        code.string() + " " + id;
+    };
+    test.is(caught, "60 okkama-known-id");
+}
+
+async test "an exception in the middle of a stream comes after its rows" {
+    let outcome = Outcome(db: TestServer().client());
+    let streamed = await outcome.streamed(
+        "SELECT number, throwIf(number = 70000) FROM numbers(100000) SETTINGS max_block_size = 1000"
+    );
+    test.ok(streamed.rows() > 0 && streamed.rows() <= 70000);
+    test.is(
+        ServerName(failure: streamed.failure()).string(),
+        "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"
+    );
+}
+
+async test "wrong credentials are refused without echoing the password" {
+    let wrong = "okkama-wrong-pw-1265";
+    let failure = await Outcome(db: TestServer().client(password: wrong)).rows("SELECT 1");
+    test.is(ServerName(failure: failure).string(), "AUTHENTICATION_FAILED");
+    let text = match failure {
+        case Maybe.some(error): error.text();
+        case Maybe.none: "";
+    };
+    test.ok(!text.contains(wrong));
+    test.ok(!text.contains(TestServer().password()));
+}
+
+async test "unreachable servers are connect_failed" {
+    for ["http://127.0.0.1:1", "http://okkama-no-such-host.invalid:8123"] -> url {
+        test.case(url) {
+            let failure = await Outcome(db: ClickHouse(url: url, password: "x")).rows("SELECT 1");
+            let kind = match failure {
+                case Maybe.some(ClickHouseError.connect_failed(_)): "connect_failed";
+                case _: "other";
+            };
+            test.is(kind, "connect_failed");
+        };
+    }
+}
+
+async test "what the package refuses is refused before sending" {
+    let db = TestServer().client();
+    let outcome = Outcome(db: db);
+    test.is(await outcome.rows("SELECT 1 FORMAT JSON"), Maybe.some(ClickHouseError.protocol(
+        "the statement chose FORMAT JSON; leave FORMAT out"
+    )));
+    test.is(
+        await outcome.rows("SELECT CAST('{}' AS JSON) AS j"),
+        Maybe.some(ClickHouseError.unsupported_type("j", "JSON"))
+    );
+    let bad_setting = try {
+        await db.rows(sql: "SELECT 1", settings: ["query_id": "x"]);
+        "";
+    }
+    catch ClickHouseError.invalid_argument(message) {
+        message;
+    };
+    test.ok(bad_setting.contains("query_id"));
+    let bad_parameter = try {
+        await db.rows(sql: "SELECT {p:String}", parameters: ["p&x": Value.text("v")]);
+        "";
+    }
+    catch ClickHouseError.invalid_argument(message) {
+        message;
+    };
+    test.ok(bad_parameter.contains("p&x"));
+    test.throws(ClickHouseError) {
+        ClickHouse(url: "http://user:secret@localhost:8123");
+    };
+    test.throws(ClickHouseError) {
+        ClickHouse(url: "ftp://localhost");
+    };
+}
+
+async test "an insert says how much it stored when a batch fails" {
+    let db = TestServer().client();
+    await db.execute("DROP TABLE IF EXISTS okkama_failing");
+    await db.execute(
+        "CREATE TABLE okkama_failing (n UInt8, CONSTRAINT small CHECK n < 100) ENGINE = MergeTree ORDER BY n"
+    );
+    let outcome = Outcome(db: db);
+    // A value that does not fit UInt8, in the second batch: nothing of that
+    // batch is sent.
+    let refused = await outcome.inserted(
+        "okkama_failing",
+        [[Value.integer(1)], [Value.integer(2)], [Value.integer(300)]],
+        2
+    );
+    let refused_cause = match refused {
+        case Maybe.some(
+            InsertFailed.not_inserted(committed, ClickHouseError.invalid_argument(message))
+        ) {
+            committed.string() + ": " + message;
+        }
+        case _: "unexpected";
+    };
+    test.is(refused_cause, "2: column n: 300 does not fit UInt8");
+    // A constraint the server checks: the batch is rejected as a whole.
+    let rejected = await outcome.inserted(
+        "okkama_failing",
+        [[Value.integer(3)], [Value.integer(4)], [Value.integer(200)], [Value.integer(5)]],
+        2
+    );
+    let rejected_cause = match rejected {
+        case Maybe.some(
+            InsertFailed.not_inserted(committed, ClickHouseError.server(_, name, _, _))
+        ) {
+            committed.string() + ": " + name;
+        }
+        case _: "unexpected";
+    };
+    test.is(rejected_cause, "2: VIOLATED_CONSTRAINT");
+    let stored = await db.rows(
+        "SELECT groupArray(n) AS all FROM (SELECT n FROM okkama_failing ORDER BY n)"
+    );
+    test.is(
+        stored[0].field("all").items().map() -> item {
+            item.int();
+        },
+        [1, 2, 3, 4]
+    );
+    // A column that does not exist: nothing sent.
+    let unknown = try {
+        await db.insert(table: "okkama_failing", rows: [[Value.integer(1)]], columns: ["missing"]);
+        "";
+    }
+    catch InsertFailed.not_inserted(committed, cause) {
+        committed.string() + " " + cause.text();
+    };
+    test.is(unknown, "0 ClickHouseError.invalid_argument(\"no column missing in okkama_failing\")");
+    await db.execute("DROP TABLE okkama_failing");
+}
+
+async test "an insert whose answer is lost is uncertain and not sent again" {
+    let db = TestServer().client(timeout: Duration(seconds: 1.rat()));
+    let checker = TestServer().client();
+    await checker.execute("DROP TABLE IF EXISTS okkama_uncertain");
+    // Each row sleeps 0.9 s while it is inserted: three rows outlast the
+    // client's two seconds (timeout plus grace).
+    await checker.execute(
+        "CREATE TABLE okkama_uncertain (n UInt8, slow UInt8 MATERIALIZED sleepEachRow(0.9)) " +
+            "ENGINE = MergeTree ORDER BY n"
+    );
+    let failure = try {
+        await db.insert(
+            table: "okkama_uncertain",
+            rows: [[Value.integer(1)], [Value.integer(2)], [Value.integer(3)]],
+            settings: ["max_execution_time": "0"]
+        );
+        Maybe<InsertFailed>.none;
+    }
+    catch failure is InsertFailed {
+        Maybe.some(failure);
+    };
+    let summary = match failure {
+        case Maybe.some(
+            InsertFailed.uncertain(committed, rows, id, ClickHouseError.timeout(phase, _))
+        ) {
+            committed.string() + " " + rows.string() + " " + phase + " " +
+                id.ends_with("-1").string();
+        }
+        case _: "unexpected";
+    };
+    test.is(summary, "0 3 headers true");
+    let id = match failure {
+        case Maybe.some(InsertFailed.uncertain(_, _, id, _)): id;
+        case _: "";
+    };
+    // The server finishes the batch anyway: the outcome really was unknown.
+    await Waiting(db: checker).finished(id);
+    let stored = await checker.rows("SELECT count() AS c FROM okkama_uncertain");
+    test.is(stored[0].int("c"), 3);
+    await checker.execute("DROP TABLE okkama_uncertain");
+}
+
+// Waits for queries on the server.
+object Waiting {
+    has db is ClickHouse;
+
+    // Asks db.
+    Waiting(:db);
+
+    // Returns once query_id no longer runs, polling for up to ten seconds.
+    async finished(query_id is string) is bool {
+        for 0..50 -> _ {
+            if !(await db.running(query_id)) {
+                return true;
+            }
+            await SystemClock().wait(Duration(seconds: 1 / 5));
+        }
+        false;
+    }
+}
+
+main() is int {
+    0;
+}
