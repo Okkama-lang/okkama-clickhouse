@@ -1,0 +1,2990 @@
+module clickhouse;
+
+// ClickHouse client over the HTTP interface, in pure Okkama.
+//
+//     let db = ClickHouse(url: "http://localhost:8123", user: "app", password: secret);
+//     await db.execute("CREATE TABLE t (id UInt64, name String) ENGINE = MergeTree ORDER BY id");
+//     await db.insert(table: "t", rows: [[Value.integer(1), Value.text("Ada")]]);
+//     for await db.stream("SELECT id, name FROM t WHERE id > {min:UInt64}", ["min": Value.integer(0)]) -> row {
+//         Stdout().writeln(row.int("id").string(), " ", row.text("name"));
+//     }
+//
+// Results travel as RowBinaryWithNamesAndTypes and inserts as RowBinary, so
+// every value is exact: integers up to 256 bits, Decimal as rat, DateTime64
+// to the nanosecond. Parameters go as `param_*` fields of the URL and are
+// typed by their `{name:Type}` placeholder; query text is never built from
+// values. Credentials travel in headers, never in the URL.
+//
+// A stream holds one chunk and one partial row at a time. An insert sends
+// bounded batches, one INSERT each; a batch whose outcome is unknown is never
+// sent again (InsertFailed.uncertain).
+
+import "cell" take Cell;
+import "async/atomic" take Atomic;
+
+import "io/buffer" take ByteBuffer;
+import "encoding/utf" take Utf8Encoded, InvalidUtf8;
+import "encoding/bytes" take ByteRange, ByteSearch;
+import "encoding/binary" take Binary, FloatBytes, FloatWidth;
+import "encoding/utf" take ByteOrder;
+import "strings/buffer" take TextBuffer;
+import "strings/parse" take Number, InvalidInteger;
+import "time/date" take Date;
+import "time/clock" take Instant;
+import "time/duration" take Duration;
+import "uuid/value" take Uuid, UuidBytes, UuidText, InvalidUuid;
+import "uuid/generation" take Uuid4s;
+import "random/source" take SecureRandom;
+import "net/ip" take IpAddress;
+import "net/failure" take NetworkFailure, NetworkOperation;
+import "net/tls" take TlsFailure, TlsPhase;
+import "crypto/x509/trust" take PemTrustStore, SystemTrustStore, TrustStore;
+import "http/client" take HttpClient, HttpTimeout, ClientClosed, HttpStaleConnection;
+import "http/client_policy" take ClientTimeouts, HttpLimits;
+import "http/endpoint" take AllEndpoints;
+import "http/message" take Request;
+import "http/method" take Method;
+import "http/header" take Headers, Header;
+import "http/body" take BytesBody, BodyReading;
+import "http/exchange" take ClientResponse;
+import "url/value" take ParsedUrl, UrlParts;
+import "url/query" take QueryParameters, QueryParameter;
+import "json" take ParsedJson;
+
+// Everything the package throws besides InsertFailed. By what it says about
+// the statement: not sent: invalid_config, invalid_argument, connect_failed,
+// closed; answered: server, protocol; outcome unknown (it may have run):
+// timeout, disconnected. The rest come from reading a result.
+enum ClickHouseError is Error = (
+    // ClickHouse(...) refused its settings.
+    invalid_config(message is string),
+    // A parameter, setting or value refused before sending.
+    invalid_argument(message is string),
+    // No connection (refused, unreachable, DNS, TLS handshake or certificate);
+    // nothing was sent.
+    connect_failed(message is string),
+    // No answer in time; the statement may have run. phase is `connection`,
+    // `headers`, `body_idle` or `query`.
+    timeout(phase is string, query_id is string),
+    // The connection broke after the statement was sent; it may have run.
+    disconnected(message is string, query_id is string),
+    // ClickHouse answered with an exception: code and name as ClickHouse
+    // spells them (60, UNKNOWN_TABLE), message without the version suffix.
+    server(code is int, name is string, message is string, query_id is string),
+    // The answer did not have the expected shape.
+    protocol(message is string),
+    // A result column has a type the package does not decode; CAST it.
+    unsupported_type(column is string, type is string),
+    // No column of that name in the row.
+    no_column(name is string),
+    // The column holds another kind of value than the one asked for.
+    wrong_type(column is string, wanted is string, found is string),
+    // The column is NULL.
+    null_value(column is string),
+    // The String column is not UTF-8; read it as bytes.
+    not_utf8(column is string),
+    // The Float column is NaN or an infinity; read it as a value.
+    not_finite(column is string),
+    // A row or a whole result is larger than the limit, in bytes.
+    too_large(limit is int),
+    // The client was closed.
+    closed
+);
+
+// What an insert that did not finish leaves behind. Batches before the
+// failing one are stored: rows_committed of them.
+enum InsertFailed is Error = (
+    // The failing batch was not stored: refused before sending, not sent, or
+    // answered by an exception (see the README on multi-partition batches).
+    not_inserted(rows_committed is int, cause is ClickHouseError),
+    // The failing batch, batch_rows rows sent as query_id, may or may not be
+    // stored: the connection broke or timed out after it was sent. It is not
+    // sent again.
+    uncertain(
+        rows_committed is int,
+        batch_rows is int,
+        query_id is string,
+        cause is ClickHouseError
+    )
+);
+
+// A Float that Okkama's always-finite float cannot hold.
+enum FloatSpecial = (
+    // Not a number.
+    nan,
+    // Positive infinity.
+    infinity,
+    // Negative infinity.
+    negative_infinity
+);
+
+// One ClickHouse value, exact. Reading a column gives the case of its type;
+// inserting accepts the case of the column's type (integer is also accepted
+// for Decimal and Float, text for Enum, IPv4, IPv6 and UUID).
+enum Value = (
+    // NULL of a Nullable column.
+    nothing,
+    // Int8 ... Int256, UInt8 ... UInt256.
+    integer(value is int),
+    // Decimal(P, S), exact.
+    decimal(value is rat),
+    // Float32, Float64, BFloat16.
+    floating(value is float),
+    // NaN or an infinity of a Float column.
+    special(value is FloatSpecial),
+    // Bool.
+    boolean(value is bool),
+    // String or FixedString that is UTF-8; Enum names; IPv4, IPv6 addresses.
+    text(value is string),
+    // String or FixedString that is not UTF-8.
+    bytes(value is @byte),
+    // Date, Date32.
+    date(value is Date),
+    // DateTime, DateTime64: the moment; the zone is the column's.
+    instant(value is Instant),
+    // UUID.
+    uuid(value is Uuid),
+    // Array(T).
+    array(items is @Value),
+    // Tuple(...).
+    tuple(items is @Value),
+    // Map(K, V): keys and values in the server's order.
+    map(keys is @Value, values is @Value)
+);
+
+// The layout of one ClickHouse type, as RowBinary carries it.
+hidden enum Shape = (
+    integer(size is int, signed is bool),
+    floating(size is int),
+    boolean,
+    text,
+    fixed(size is int),
+    decimal(size is int, precision is int, scale is int),
+    date,
+    date32,
+    date_time,
+    date_time64(precision is int),
+    uuid,
+    ipv4,
+    ipv6,
+    enumeration(size is int, names is @string, codes is @int),
+    nullable(inner is Shape),
+    array(inner is Shape),
+    tuple(items is @Shape),
+    map(key is Shape, value is Shape),
+    nothing
+);
+
+// Not enough bytes yet for a whole row.
+hidden enum Short is Error = (data);
+
+// A ClickHouse type name read into a Shape.
+hidden object TypeText {
+    has text is string;
+    has characters is @char;
+
+    TypeText(text is string) {
+        self.text = text;
+        characters = text.characters();
+    }
+
+    // The shape; ClickHouseError.unsupported_type for a type the package does
+    // not decode, with column for the message.
+    shape(column is string) is Shape {
+        let at = Cell(0);
+        let shape = try {
+            self.parsed(at);
+        }
+        catch Short.data {
+            throw ClickHouseError.unsupported_type(column, text);
+        };
+        self.spaces(at);
+        confirm at.value() == characters.size()
+            else throw ClickHouseError.unsupported_type(column, text);
+        shape;
+    }
+
+    hidden parsed(at is Cell<int>) is Shape {
+        let name = self.word(at);
+        match name {
+            case "Int8": Shape.integer(1, true);
+            case "Int16": Shape.integer(2, true);
+            case "Int32": Shape.integer(4, true);
+            case "Int64": Shape.integer(8, true);
+            case "Int128": Shape.integer(16, true);
+            case "Int256": Shape.integer(32, true);
+            case "UInt8": Shape.integer(1, false);
+            case "UInt16": Shape.integer(2, false);
+            case "UInt32": Shape.integer(4, false);
+            case "UInt64": Shape.integer(8, false);
+            case "UInt128": Shape.integer(16, false);
+            case "UInt256": Shape.integer(32, false);
+            case "Float32": Shape.floating(4);
+            case "Float64": Shape.floating(8);
+            case "BFloat16": Shape.floating(2);
+            case "Bool": Shape.boolean;
+            case "String": Shape.text;
+            case "UUID": Shape.uuid;
+            case "IPv4": Shape.ipv4;
+            case "IPv6": Shape.ipv6;
+            case "Date": Shape.date;
+            case "Date32": Shape.date32;
+            case "Nothing": Shape.nothing;
+            case "FixedString" {
+                self.open(at);
+                let size = self.number(at);
+                self.close(at);
+                Shape.fixed(size);
+            }
+            case "DateTime" {
+                if self.opens(at) {
+                    self.quoted(at);
+                    self.close(at);
+                }
+                Shape.date_time;
+            }
+            case "DateTime64" {
+                self.open(at);
+                let precision = self.number(at);
+                if self.comma(at) {
+                    self.quoted(at);
+                }
+                self.close(at);
+                confirm precision >= 0 && precision <= 9 else throw Short.data;
+                Shape.date_time64(precision);
+            }
+            case "Decimal" {
+                self.open(at);
+                let precision = self.number(at);
+                let scale = if self.comma(at): self.number(at) else: 0;
+                self.close(at);
+                self.decimal(precision, scale);
+            }
+            case "Decimal32", "Decimal64", "Decimal128", "Decimal256" {
+                self.open(at);
+                let scale = self.number(at);
+                self.close(at);
+                let precision = match name {
+                    case "Decimal32": 9;
+                    case "Decimal64": 18;
+                    case "Decimal128": 38;
+                    case _: 76;
+                };
+                self.decimal(precision, scale);
+            }
+            case "Enum8", "Enum16" {
+                self.open(at);
+                let empty_names is @string = [];
+                let empty_codes is @int = [];
+                let names = Cell(empty_names);
+                let codes = Cell(empty_codes);
+                loop {
+                    names.replace(names.value() + [self.quoted(at)]);
+                    self.expect(at, '=');
+                    codes.replace(codes.value() + [self.number(at)]);
+                    last if !self.comma(at);
+                }
+                self.close(at);
+                Shape.enumeration(if name == "Enum8": 1 else: 2, names.value(), codes.value());
+            }
+            case "Nullable" {
+                Shape.nullable(self.argument(at));
+            }
+            case "LowCardinality" {
+                self.argument(at);
+            }
+            case "Array" {
+                Shape.array(self.argument(at));
+            }
+            case "SimpleAggregateFunction" {
+                self.open(at);
+                self.function(at);
+                self.expect(at, ',');
+                let inner = self.parsed(at);
+                self.close(at);
+                inner;
+            }
+            case "Map" {
+                self.open(at);
+                let key = self.parsed(at);
+                self.expect(at, ',');
+                let value = self.parsed(at);
+                self.close(at);
+                Shape.map(key, value);
+            }
+            case "Tuple" {
+                self.open(at);
+                let empty is @Shape = [];
+                let items = Cell(empty);
+                loop {
+                    items.replace(items.value() + [self.element(at)]);
+                    last if !self.comma(at);
+                }
+                self.close(at);
+                Shape.tuple(items.value());
+            }
+            else {
+                throw Short.data;
+            }
+        }
+    }
+
+    // A tuple element, named (`a UInt8`, `` `a b` UInt8 ``) or not.
+    hidden element(at is Cell<int>) is Shape {
+        self.spaces(at);
+        let start = at.value();
+        if (characters[start] else ' ') == '`' {
+            self.backquoted(at);
+            return self.parsed(at);
+        }
+        self.word(at);
+        self.spaces(at);
+        let following = characters[at.value()] else ')';
+        if following == ',' || following == ')' || following == '(' {
+            at.replace(start);
+            self.parsed(at);
+        }
+        else {
+            self.parsed(at);
+        }
+    }
+
+    // The character at `at`; Short.data past the end. (An index fallback
+    // cannot throw before Okkama 0.7.3, #1267.)
+    hidden taken(at is Cell<int>) is char {
+        confirm at.value() < characters.size() else throw Short.data;
+        characters[at.value()];
+    }
+
+    hidden argument(at is Cell<int>) is Shape {
+        self.open(at);
+        let inner = self.parsed(at);
+        self.close(at);
+        inner;
+    }
+
+    // The function of a SimpleAggregateFunction, with its own parameters.
+    hidden function(at is Cell<int>) is void {
+        self.word(at);
+        if self.opens(at) {
+            loop {
+                self.spaces(at);
+                let c = self.taken(at);
+                at.replace(at.value() + 1);
+                last if c == ')';
+            }
+        }
+    }
+
+    hidden decimal(precision is int, scale is int) is Shape {
+        confirm precision >= 1 && precision <= 76 && scale >= 0 && scale <= precision
+            else throw Short.data;
+        let size = if precision <= 9 {
+            4;
+        }
+        else if precision <= 18 {
+            8;
+        }
+        else if precision <= 38 {
+            16;
+        }
+        else {
+            32;
+        };
+        Shape.decimal(size, precision, scale);
+    }
+
+    hidden spaces(at is Cell<int>) is void {
+        loop {
+            let c = characters[at.value()] else '.';
+            last if c != ' ';
+            at.replace(at.value() + 1);
+        }
+    }
+
+    hidden word(at is Cell<int>) is string {
+        self.spaces(at);
+        let start = at.value();
+        loop {
+            let c = characters[at.value()] else '(';
+            let code = c.code();
+            last if !(code >= 65 && code <= 90
+                || code >= 97 && code <= 122
+                || code >= 48 && code <= 57
+                || c == '_');
+            at.replace(at.value() + 1);
+        }
+        confirm at.value() > start else throw Short.data;
+        text.slice(start, at.value());
+    }
+
+    hidden number(at is Cell<int>) is int {
+        self.spaces(at);
+        let start = at.value();
+        if (characters[start] else ' ') == '-' {
+            at.replace(start + 1);
+        }
+        loop {
+            let code = (characters[at.value()] else ' ').code();
+            last if code < 48 || code > 57;
+            at.replace(at.value() + 1);
+        }
+        try {
+            Number(text.slice(start, at.value())).int();
+        }
+        catch failure is InvalidInteger {
+            throw Short.data;
+        };
+    }
+
+    // A '...' literal with backslash escapes, unescaped.
+    hidden quoted(at is Cell<int>) is string {
+        self.expect(at, '\'');
+        let out = TextBuffer();
+        loop {
+            let c = self.taken(at);
+            at.replace(at.value() + 1);
+            last if c == '\'';
+            if c == '\\' {
+                let escaped = self.taken(at);
+                at.replace(at.value() + 1);
+                out.write(escaped.string());
+            }
+            else {
+                out.write(c.string());
+            }
+        }
+        out.string();
+    }
+
+    hidden backquoted(at is Cell<int>) is void {
+        self.expect(at, '`');
+        loop {
+            let c = self.taken(at);
+            at.replace(at.value() + 1);
+            if c == '\\' {
+                at.replace(at.value() + 1);
+            }
+            last if c == '`';
+        }
+    }
+
+    hidden open(at is Cell<int>) is void {
+        self.expect(at, '(');
+    }
+
+    hidden close(at is Cell<int>) is void {
+        self.expect(at, ')');
+    }
+
+    hidden opens(at is Cell<int>) is bool {
+        self.spaces(at);
+        if (characters[at.value()] else ' ') == '(' {
+            at.replace(at.value() + 1);
+            true;
+        }
+        else {
+            false;
+        }
+    }
+
+    hidden comma(at is Cell<int>) is bool {
+        self.spaces(at);
+        if (characters[at.value()] else ' ') == ',' {
+            at.replace(at.value() + 1);
+            true;
+        }
+        else {
+            false;
+        }
+    }
+
+    hidden expect(at is Cell<int>, wanted is char) is void {
+        self.spaces(at);
+        confirm (characters[at.value()] else ' ') == wanted else throw Short.data;
+        at.replace(at.value() + 1);
+    }
+
+    test "scalar and nested types" {
+        test.is(TypeText("UInt256").shape("c"), Shape.integer(32, false));
+        test.is(TypeText("Decimal(18, 4)").shape("c"), Shape.decimal(8, 18, 4));
+        test.is(TypeText("Decimal128(3)").shape("c"), Shape.decimal(16, 38, 3));
+        test.is(TypeText("DateTime64(6, 'Asia/Tokyo')").shape("c"), Shape.date_time64(6));
+        test.is(TypeText("DateTime('UTC')").shape("c"), Shape.date_time);
+        test.is(
+            TypeText("LowCardinality(Nullable(String))").shape("c"),
+            Shape.nullable(Shape.text)
+        );
+        test.is(
+            TypeText("Map(String, Array(Tuple(a UInt8, `b c` Nullable(Int32))))").shape("c"),
+            Shape.map(
+                Shape.text,
+                Shape.array(
+                    Shape.tuple([Shape.integer(1, false), Shape.nullable(Shape.integer(4, true))])
+                )
+            )
+        );
+        test.is(
+            TypeText("Enum8('a' = 1, 'it\\'s' = -2)").shape("c"),
+            Shape.enumeration(1, ["a", "it's"], [1, -2])
+        );
+        test.is(
+            TypeText("SimpleAggregateFunction(anyLast, UInt64)").shape("c"),
+            Shape.integer(8, false)
+        );
+        test.is(
+            TypeText("Tuple(UInt8, String)").shape("c"),
+            Shape.tuple([Shape.integer(1, false), Shape.text])
+        );
+    }
+
+    test "unsupported types name the column" {
+        test.is(
+            test.throws(ClickHouseError) {
+                TypeText("JSON").shape("doc");
+            },
+            ClickHouseError.unsupported_type("doc", "JSON")
+        );
+        test.is(
+            test.throws(ClickHouseError) {
+                TypeText("Decimal(80, 2)").shape("d");
+            },
+            ClickHouseError.unsupported_type("d", "Decimal(80, 2)")
+        );
+        test.throws(ClickHouseError) {
+            TypeText("Array(UInt8").shape("x");
+        };
+    }
+}
+
+// Reads RowBinary values of known shapes from bytes, at a moving offset.
+hidden object RowBinaryReading {
+    has data is @byte;
+
+    RowBinaryReading(:data);
+
+    // The size of data.
+    size() is int {
+        data.size();
+    }
+
+    // One row of shapes at `at`; Short.data when the bytes end first.
+    row(shapes is @Shape, at is Cell<int>) is @Value {
+        shapes.map() -> shape {
+            self.value(shape, at);
+        };
+    }
+
+    // Count columns, names and types of a RowBinaryWithNamesAndTypes head.
+    head(at is Cell<int>) is @@string {
+        let count = self.varint(at);
+        let names = (0..count).map() -> _ {
+            self.string(at);
+        };
+        let types = (0..count).map() -> _ {
+            self.string(at);
+        };
+        [names, types];
+    }
+
+    value(shape is Shape, at is Cell<int>) is Value {
+        match shape {
+            case Shape.integer(size, signed) {
+                Value.integer(self.integer(size, signed, at));
+            }
+            case Shape.floating(size) {
+                self.floating(size, at);
+            }
+            case Shape.boolean {
+                Value.boolean(self.integer(1, false, at) != 0);
+            }
+            case Shape.text {
+                let length = self.varint(at);
+                self.text(length, at);
+            }
+            case Shape.fixed(size) {
+                self.text(size, at);
+            }
+            case Shape.decimal(size, _, scale) {
+                Value.decimal(self.integer(size, true, at) / 10.pow(scale));
+            }
+            case Shape.date {
+                Value.date(Date(day_number: EPOCH_DAY + self.integer(2, false, at)));
+            }
+            case Shape.date32 {
+                Value.date(Date(day_number: EPOCH_DAY + self.integer(4, true, at)));
+            }
+            case Shape.date_time {
+                Value.instant(Instant(Duration(seconds: self.integer(4, false, at).rat())));
+            }
+            case Shape.date_time64(precision) {
+                Value.instant(
+                    Instant(Duration(seconds: self.integer(8, true, at) / 10.pow(precision)))
+                );
+            }
+            case Shape.uuid {
+                let raw = self.take(16, at);
+                Value.uuid(
+                    UuidText(
+                        UuidBytes(raw.slice(0, 8).reversed() + raw.slice(8, 16).reversed()).string()
+                    )
+                );
+            }
+            case Shape.ipv4 {
+                let raw = self.take(4, at);
+                Value.text(raw.reversed().map() -> part {
+                    part.string();
+                }.join("."));
+            }
+            case Shape.ipv6 {
+                let raw = self.take(16, at);
+                let groups = (0..8).map() -> group {
+                    HexWord(number: raw[2 * group].int() * 256 + raw[2 * group + 1].int()).string();
+                };
+                Value.text(IpAddress(groups.join(":")).string());
+            }
+            case Shape.enumeration(size, names, codes) {
+                let code = self.integer(size, true, at);
+                let index = codes.index_of(code) else throw ClickHouseError.protocol(
+                    "enum code " + code.string() + " is not in the column's type"
+                );
+                Value.text(names[index]);
+            }
+            case Shape.nullable(inner) {
+                if self.integer(1, false, at) != 0 {
+                    Value.nothing;
+                }
+                else {
+                    self.value(inner, at);
+                }
+            }
+            case Shape.array(inner) {
+                let count = self.varint(at);
+                Value.array((0..count).map() -> _ {
+                    self.value(inner, at);
+                });
+            }
+            case Shape.tuple(items) {
+                Value.tuple(items.map() -> item {
+                    self.value(item, at);
+                });
+            }
+            case Shape.map(key, value) {
+                let count = self.varint(at);
+                let pairs = (0..count).map() -> _ {
+                    [self.value(key, at), self.value(value, at)];
+                };
+                Value.map(
+                    pairs.map() -> pair {
+                        pair[0];
+                    },
+                    pairs.map() -> pair {
+                        pair[1];
+                    }
+                );
+            }
+            case Shape.nothing {
+                Value.nothing;
+            }
+        }
+    }
+
+    // A little-endian integer of size bytes.
+    hidden integer(size is int, signed is bool, at is Cell<int>) is int {
+        let start = at.value();
+        confirm start + size <= data.size() else throw Short.data;
+        at.replace(start + size);
+        let unsigned = (1..=size).reduce(0) -> sum, k {
+            sum * 256 + data[start + size - k].int();
+        };
+        if signed && data[start + size - 1].int() >= 128 {
+            unsigned - 256.pow(size);
+        }
+        else {
+            unsigned;
+        }
+    }
+
+    // An unsigned LEB128 number.
+    hidden varint(at is Cell<int>) is int {
+        let start = at.value();
+        let shift = Cell(0);
+        let sum = Cell(0);
+        loop {
+            let b = self.integer(1, false, at);
+            sum.replace(sum.value() + (b % 128) * 2.pow(shift.value()));
+            shift.replace(shift.value() + 7);
+            last if b < 128;
+            confirm shift.value() < 70
+                else throw ClickHouseError.protocol("varint too long at " + start.string());
+        }
+        sum.value();
+    }
+
+    hidden take(size is int, at is Cell<int>) is @byte {
+        let start = at.value();
+        confirm start + size <= data.size() else throw Short.data;
+        at.replace(start + size);
+        data.slice(start, start + size);
+    }
+
+    hidden string(at is Cell<int>) is string {
+        let length = self.varint(at);
+        let start = at.value();
+        confirm start + length <= data.size() else throw Short.data;
+        at.replace(start + length);
+        try {
+            ByteRange(source: data, start: start, end: start + length).text();
+        }
+        catch failure is InvalidUtf8 {
+            throw ClickHouseError.protocol("a column name or type is not UTF-8");
+        };
+    }
+
+    // length bytes as text when they are UTF-8, else as bytes.
+    hidden text(length is int, at is Cell<int>) is Value {
+        let start = at.value();
+        confirm start + length <= data.size() else throw Short.data;
+        at.replace(start + length);
+        try {
+            Value.text(ByteRange(source: data, start: start, end: start + length).text());
+        }
+        catch failure is InvalidUtf8 {
+            Value.bytes(data.slice(start, start + length));
+        };
+    }
+
+    hidden floating(size is int, at is Cell<int>) is Value {
+        let raw = self.take(size, at);
+        let wide = if size == 2: [byte(0), byte(0)] + raw else: raw;
+        let top = wide[wide.size() - 1].int();
+        let low = wide[wide.size() - 2].int();
+        let all_exponent = if wide.size() == 4 {
+            top % 128 == 127 && low >= 128;
+        }
+        else {
+            top % 128 == 127 && low >= 240;
+        };
+        if !all_exponent {
+            return Value.floating(
+                Binary(bytes: wide, order: ByteOrder.little).float(
+                    if wide.size() == 4: FloatWidth.bits32 else: FloatWidth.bits64
+                )
+            );
+        }
+        let mantissa_bits = if wide.size() == 4 {
+            low % 128 + wide[1].int() + wide[0].int();
+        }
+        else {
+            low % 16 + (0..6).reduce(0) -> sum, k {
+                sum + wide[k].int();
+            };
+        };
+        if mantissa_bits != 0 {
+            Value.special(FloatSpecial.nan);
+        }
+        else if top >= 128 {
+            Value.special(FloatSpecial.negative_infinity);
+        }
+        else {
+            Value.special(FloatSpecial.infinity);
+        }
+    }
+
+    test "integers, signed and wide" {
+        let data is @byte = [byte(255), byte(255), byte(0), byte(128)];
+        let at = Cell(0);
+        test.is(RowBinaryReading(data: data).value(Shape.integer(2, true), at), Value.integer(-1));
+        test.is(
+            RowBinaryReading(data: data).value(Shape.integer(2, true), at),
+            Value.integer(-32768)
+        );
+        let max is @byte = (0..32).map() -> _ {
+            byte(255);
+        };
+        test.is(
+            RowBinaryReading(data: max).value(Shape.integer(32, false), Cell(0)),
+            Value.integer(2.pow(256) - 1)
+        );
+        test.is(
+            RowBinaryReading(data: max).value(Shape.integer(32, true), Cell(0)),
+            Value.integer(-1)
+        );
+    }
+
+    test "short data throws Short" {
+        let data is @byte = [byte(1), byte(2)];
+        test.throws(Short) {
+            RowBinaryReading(data: data).value(Shape.integer(4, false), Cell(0));
+        };
+        let partial is @byte = [byte(5), byte(97)];
+        test.throws(Short) {
+            RowBinaryReading(data: partial).value(Shape.text, Cell(0));
+        };
+    }
+
+    test "decimal, nullable, special floats" {
+        let data is @byte = [byte(0x0e), byte(0x30), byte(0), byte(0), byte(1)];
+        let at = Cell(0);
+        let reading = RowBinaryReading(data: data);
+        test.is(reading.value(Shape.decimal(4, 9, 4), at), Value.decimal(12302 / 10000));
+        test.is(reading.value(Shape.nullable(Shape.text), at), Value.nothing);
+        let nan is @byte = [byte(0), byte(0), byte(0xc0), byte(0x7f)];
+        test.is(
+            RowBinaryReading(data: nan).value(Shape.floating(4), Cell(0)),
+            Value.special(FloatSpecial.nan)
+        );
+        let minus is @byte = [
+            byte(0),
+            byte(0),
+            byte(0),
+            byte(0),
+            byte(0),
+            byte(0),
+            byte(0xf0),
+            byte(0xff)
+        ];
+        test.is(
+            RowBinaryReading(data: minus).value(Shape.floating(8), Cell(0)),
+            Value.special(FloatSpecial.negative_infinity)
+        );
+        let half is @byte = [byte(0), byte(0), byte(0), byte(0x3f)];
+        test.is(
+            RowBinaryReading(data: half).value(Shape.floating(4), Cell(0)),
+            Value.floating(0.5)
+        );
+    }
+}
+
+// The day number of 1970-01-01 in time/date's numbering.
+hidden const EPOCH_DAY = 719163;
+
+// A 16-bit group in lowercase hexadecimal, without leading zeros.
+hidden object HexWord {
+    has number is int;
+
+    HexWord(:number);
+
+    string() is string {
+        let digits = "0123456789abcdef".characters();
+        if number < 16 {
+            digits[number].string();
+        }
+        else {
+            HexWord(number: (number / 16).int()).string() + digits[number % 16].string();
+        }
+    }
+}
+
+// Writes values as RowBinary for the shapes of their columns, refusing a
+// value that does not fit exactly.
+hidden object RowBinaryWriting {
+    has column is string;
+
+    RowBinaryWriting(:column);
+
+    bytes(shape is Shape, value is Value) is @byte {
+        match shape {
+            case Shape.integer(size, signed) {
+                let number = match value {
+                    case Value.integer(n): n;
+                    case Value.boolean(b): if b: 1 else: 0;
+                    case _: throw self.wrong("an integer", value);
+                };
+                self.integer(number, size, signed, self.integer_name(size, signed));
+            }
+            case Shape.floating(size) {
+                self.floating(size, value);
+            }
+            case Shape.boolean {
+                match value {
+                    case Value.boolean(b): [byte(if b: 1 else: 0)];
+                    case _: throw self.wrong("a boolean", value);
+                };
+            }
+            case Shape.text {
+                let raw = self.raw(value);
+                self.varint(raw.size()) + raw;
+            }
+            case Shape.fixed(size) {
+                let raw = self.raw(value);
+                confirm raw.size() <= size
+                    else throw self.refused(
+                        raw.size().string() + " bytes do not fit FixedString(" + size.string() + ")"
+                    );
+                raw + (raw.size()..size).map() -> _ {
+                    byte(0);
+                };
+            }
+            case Shape.decimal(size, precision, scale) {
+                let number = match value {
+                    case Value.decimal(r): r;
+                    case Value.integer(n): n.rat();
+                    case _: throw self.wrong("a decimal", value);
+                };
+                let scaled = number * 10.pow(scale).rat();
+                let name = "Decimal(" + precision.string() + ", " + scale.string() + ")";
+                confirm scaled.denominator() == 1
+                    else throw self.refused(
+                        "the value has more than " + scale.string() + " decimal places for " + name
+                    );
+                confirm scaled.numerator().abs() < 10.pow(precision)
+                    else throw self.refused(
+                        "the value does not fit " + name
+                    );
+                self.integer(scaled.numerator(), size, true, name);
+            }
+            case Shape.date {
+                let day = self.day(value);
+                confirm day >= 0 && day <= 65535
+                    else throw self.refused(
+                        "the date is outside Date's range 1970-01-01 to 2149-06-06"
+                    );
+                self.integer(day, 2, false, "Date");
+            }
+            case Shape.date32 {
+                let day = self.day(value);
+                confirm day >= -25567 && day <= 120529
+                    else throw self.refused(
+                        "the date is outside Date32's range 1900-01-01 to 2299-12-31"
+                    );
+                self.integer(day, 4, true, "Date32");
+            }
+            case Shape.date_time {
+                let seconds = self.seconds(value);
+                confirm seconds.denominator() == 1
+                    else throw self.refused(
+                        "DateTime holds whole seconds; use DateTime64 for fractions"
+                    );
+                confirm seconds >= 0.rat() && seconds < 2.pow(32).rat()
+                    else throw self.refused(
+                        "the moment is outside DateTime's range 1970-01-01 to 2106-02-07"
+                    );
+                self.integer(seconds.numerator(), 4, false, "DateTime");
+            }
+            case Shape.date_time64(precision) {
+                let ticks = self.seconds(value) * 10.pow(precision).rat();
+                confirm ticks.denominator() == 1
+                    else throw self.refused(
+                        "the moment has more digits than DateTime64(" + precision.string() + ")"
+                    );
+                let seconds = self.seconds(value);
+                confirm seconds >= DATE_TIME64_FIRST.rat() && seconds < DATE_TIME64_END.rat()
+                    else throw self.refused(
+                        "the moment is outside DateTime64's range 1900-01-01 to 2299-12-31"
+                    );
+                self.integer(ticks.numerator(), 8, true, "DateTime64");
+            }
+            case Shape.uuid {
+                let raw = match value {
+                    case Value.uuid(u): u.bytes();
+                    case Value.text(t) {
+                        try {
+                            UuidText(t).bytes();
+                        }
+                        catch failure is InvalidUuid {
+                            throw self.refused("the text is not a UUID");
+                        };
+                    }
+                    case _: throw self.wrong("a UUID", value);
+                };
+                raw.slice(0, 8).reversed() + raw.slice(8, 16).reversed();
+            }
+            case Shape.ipv4 {
+                let raw = self.address(value);
+                confirm raw.size() == 4 else throw self.refused("the address is not IPv4");
+                raw.reversed();
+            }
+            case Shape.ipv6 {
+                let raw = self.address(value);
+                if raw.size() == 4 {
+                    (0..10).map() -> _ {
+                        byte(0);
+                    } + [byte(255), byte(255)] + raw;
+                }
+                else {
+                    raw;
+                }
+            }
+            case Shape.enumeration(size, names, codes) {
+                let code = match value {
+                    case Value.text(name) {
+                        codes[names.index_of(name) else throw self.refused(
+                            "the name is not one of the Enum's"
+                        )];
+                    }
+                    case Value.integer(n) {
+                        confirm codes.contains(n)
+                            else throw self.refused(
+                                n.string() + " is not one of the Enum's codes"
+                            );
+                        n;
+                    }
+                    case _: throw self.wrong("an Enum name", value);
+                };
+                self.integer(code, size, true, "Enum");
+            }
+            case Shape.nullable(inner) {
+                if value == Value.nothing {
+                    [byte(1)];
+                }
+                else {
+                    [byte(0)] + self.bytes(inner, value);
+                }
+            }
+            case Shape.array(inner) {
+                match value {
+                    case Value.array(items) {
+                        items.reduce(self.varint(items.size())) -> all, item {
+                            all + self.bytes(inner, item);
+                        };
+                    }
+                    case _: throw self.wrong("an array", value);
+                };
+            }
+            case Shape.tuple(shapes) {
+                match value {
+                    case Value.tuple(items) {
+                        confirm items.size() == shapes.size()
+                            else throw self.refused(
+                                "the tuple has " + items.size().string() + " items, the column " +
+                                    shapes.size().string()
+                            );
+                        let empty is @byte = [];
+                        (0..items.size()).reduce(empty) -> all, k {
+                            all + self.bytes(shapes[k], items[k]);
+                        };
+                    }
+                    case _: throw self.wrong("a tuple", value);
+                };
+            }
+            case Shape.map(key, item) {
+                match value {
+                    case Value.map(keys, values) {
+                        confirm keys.size() == values.size()
+                            else throw self.refused(
+                                "the map has " + keys.size().string() + " keys and " +
+                                    values.size().string() + " values"
+                            );
+                        (0..keys.size()).reduce(self.varint(keys.size())) -> all, k {
+                            all + self.bytes(key, keys[k]) + self.bytes(item, values[k]);
+                        };
+                    }
+                    case _: throw self.wrong("a map", value);
+                };
+            }
+            case Shape.nothing {
+                confirm value == Value.nothing else throw self.wrong("NULL", value);
+                let empty is @byte = [];
+                empty;
+            }
+        }
+    }
+
+    // number as size little-endian bytes, refused when it does not fit.
+    hidden integer(number is int, size is int, signed is bool, name is string) is @byte {
+        let span = 256.pow(size);
+        let fits = if signed {
+            number >= 0 - (span / 2).int() && number < (span / 2).int();
+        }
+        else {
+            number >= 0 && number < span;
+        };
+        confirm fits else throw self.refused(number.string() + " does not fit " + name);
+        let unsigned = if number < 0: number + span else: number;
+        (0..size).map() -> k {
+            byte((unsigned / 256.pow(k)).int() % 256);
+        };
+    }
+
+    hidden integer_name(size is int, signed is bool) is string {
+        (if signed: "Int" else: "UInt") + (size * 8).string();
+    }
+
+    hidden floating(size is int, value is Value) is @byte {
+        let special = match value {
+            case Value.special(kind): Maybe.some(kind);
+            case _: Maybe<FloatSpecial>.none;
+        };
+        match special {
+            case Maybe.some(kind) {
+                let low = if kind == FloatSpecial.nan {
+                    if size == 8: 0xf8 else: 0xc0;
+                }
+                else {
+                    if size == 8: 0xf0 else: 0x80;
+                };
+                let high = if kind == FloatSpecial.negative_infinity: 0xff else: 0x7f;
+                return (0..(size - 2)).map() -> _ {
+                    byte(0);
+                } + [byte(low), byte(high)];
+            }
+            case Maybe.none {}
+        }
+        let number = match value {
+            case Value.floating(f): f;
+            case Value.integer(n) {
+                let f = n.float();
+                confirm f.int() == n
+                    else throw self.refused(n.string() + " is not exact as a float");
+                f;
+            }
+            case _: throw self.wrong("a float", value);
+        };
+        if size == 8 {
+            FloatBytes(value: number, width: FloatWidth.bits64, order: ByteOrder.little).bytes();
+        }
+        else if size == 4 {
+            FloatBytes(value: number, width: FloatWidth.bits32, order: ByteOrder.little).bytes();
+        }
+        else {
+            let wide = FloatBytes(value: number, width: FloatWidth.bits32, order: ByteOrder.little)
+                .bytes();
+            confirm wide[0].int() == 0 && wide[1].int() == 0
+                else throw self.refused(
+                    "the value is not exact in BFloat16"
+                );
+            wide.slice(2, 4);
+        }
+    }
+
+    hidden raw(value is Value) is @byte {
+        match value {
+            case Value.text(t): Utf8Encoded(t).bytes();
+            case Value.bytes(b): b;
+            case _: throw self.wrong("text or bytes", value);
+        };
+    }
+
+    hidden day(value is Value) is int {
+        match value {
+            case Value.date(d): d.day_number() - EPOCH_DAY;
+            case _: throw self.wrong("a date", value);
+        };
+    }
+
+    hidden seconds(value is Value) is rat {
+        match value {
+            case Value.instant(i): i.unix_duration()::Span::seconds;
+            case _: throw self.wrong("an instant", value);
+        };
+    }
+
+    hidden address(value is Value) is @byte {
+        match value {
+            case Value.text(t) {
+                try {
+                    IpAddress(t).bytes();
+                }
+                catch failure is Error {
+                    throw self.refused("the text is not an IP address");
+                };
+            }
+            case _: throw self.wrong("an IP address as text", value);
+        };
+    }
+
+    hidden varint(number is int) is @byte {
+        if number < 128 {
+            [byte(number)];
+        }
+        else {
+            [byte(number % 128 + 128)] + self.varint((number / 128).int());
+        }
+    }
+
+    hidden wrong(wanted is string, value is Value) is ClickHouseError {
+        ClickHouseError.invalid_argument(
+            "column " + column + ": wants " + wanted + ", got " + ValueKind(value: value).string()
+        );
+    }
+
+    hidden refused(reason is string) is ClickHouseError {
+        ClickHouseError.invalid_argument("column " + column + ": " + reason);
+    }
+
+    test "values round-trip through RowBinary at the edges" {
+        for [
+            Value.integer(-128),
+            Value.integer(127)
+        ] -> value {
+            test.is(RoundTrip(shape: Shape.integer(1, true)).value(value), value);
+        }
+        test.is(
+            RoundTrip(shape: Shape.integer(8, false)).value(Value.integer(2.pow(64) - 1)),
+            Value.integer(2.pow(64) - 1)
+        );
+        test.is(
+            RoundTrip(shape: Shape.integer(32, true)).value(Value.integer(0 - 2.pow(255))),
+            Value.integer(0 - 2.pow(255))
+        );
+        test.is(
+            RoundTrip(shape: Shape.integer(16, false)).value(Value.integer(2.pow(128) - 1)),
+            Value.integer(2.pow(128) - 1)
+        );
+        let huge = Value.decimal((0 - 10.pow(65)).rat() + 1 / 10.pow(10));
+        test.is(RoundTrip(shape: Shape.decimal(32, 76, 10)).value(huge), huge);
+        test.is(RoundTrip(shape: Shape.nullable(Shape.text)).value(Value.nothing), Value.nothing);
+        let items = Value.array([Value.integer(1), Value.nothing]);
+        test.is(
+            RoundTrip(shape: Shape.array(Shape.nullable(Shape.integer(4, true)))).value(items),
+            items
+        );
+        for [FloatSpecial.nan, FloatSpecial.infinity, FloatSpecial.negative_infinity] -> kind {
+            for [2, 4, 8] -> size {
+                test.is(
+                    RoundTrip(shape: Shape.floating(size)).value(Value.special(kind)),
+                    Value.special(kind)
+                );
+            }
+        }
+        test.is(
+            RoundTrip(shape: Shape.floating(2)).value(Value.floating(1.5)),
+            Value.floating(1.5)
+        );
+        test.is(
+            RoundTrip(shape: Shape.floating(8)).value(Value.floating(0.1)),
+            Value.floating(0.1)
+        );
+        let binary = Value.bytes([byte(0), byte(255)]);
+        test.is(RoundTrip(shape: Shape.text).value(binary), binary);
+        test.is(
+            RoundTrip(shape: Shape.fixed(4)).value(Value.text("ab")),
+            Value.text("ab\u{0}\u{0}")
+        );
+        let id = Value.uuid(UuidText("6ba7b810-9dad-11d1-80b4-00c04fd430c8"));
+        test.is(RoundTrip(shape: Shape.uuid).value(id), id);
+        test.is(RoundTrip(shape: Shape.ipv4).value(Value.text("10.1.2.3")), Value.text("10.1.2.3"));
+        test.is(
+            RoundTrip(shape: Shape.ipv6).value(Value.text("2001:db8::1")),
+            Value.text("2001:db8::1")
+        );
+        let day = Value.date(Date(year: 2149, month: 6, day: 6));
+        test.is(RoundTrip(shape: Shape.date).value(day), day);
+        let early = Value.date(Date(year: 1900, month: 1, day: 1));
+        test.is(RoundTrip(shape: Shape.date32).value(early), early);
+        let moment = Value.instant(
+            Instant(Duration(seconds: 1704164645.rat() + 123456789 / 1000000000))
+        );
+        test.is(RoundTrip(shape: Shape.date_time64(9)).value(moment), moment);
+        let shapes = Shape.enumeration(1, ["a", "b"], [1, -2]);
+        test.is(RoundTrip(shape: shapes).value(Value.text("b")), Value.text("b"));
+        test.is(RoundTrip(shape: shapes).value(Value.integer(1)), Value.text("a"));
+        let entries = Value.map(
+            [Value.text("k")],
+            [Value.tuple([Value.integer(1), Value.boolean(true)])]
+        );
+        test.is(
+            RoundTrip(
+                shape: Shape.map(Shape.text, Shape.tuple([Shape.integer(2, false), Shape.boolean]))
+            ).value(entries),
+            entries
+        );
+    }
+
+    test "values that do not fit are refused, not rounded" {
+        for [
+            RoundTrip(shape: Shape.integer(1, false)),
+            RoundTrip(shape: Shape.integer(1, true))
+        ] -> trip {
+            test.throws(ClickHouseError) {
+                trip.value(Value.integer(256));
+            };
+        }
+        test.throws(ClickHouseError) {
+            RoundTrip(shape: Shape.decimal(4, 9, 2)).value(Value.decimal(1 / 1000));
+        };
+        test.throws(ClickHouseError) {
+            RoundTrip(shape: Shape.decimal(4, 3, 0)).value(Value.integer(1000));
+        };
+        test.throws(ClickHouseError) {
+            RoundTrip(shape: Shape.date_time).value(
+                Value.instant(Instant(Duration(seconds: 1 / 2)))
+            );
+        };
+        test.throws(ClickHouseError) {
+            RoundTrip(shape: Shape.date_time64(3)).value(
+                Value.instant(Instant(Duration(seconds: 1 / 10000)))
+            );
+        };
+        test.throws(ClickHouseError) {
+            RoundTrip(shape: Shape.fixed(1)).value(Value.text("ab"));
+        };
+        test.throws(ClickHouseError) {
+            RoundTrip(shape: Shape.integer(4, true)).value(Value.text("1"));
+        };
+        test.throws(ClickHouseError) {
+            RoundTrip(shape: Shape.integer(4, true)).value(Value.nothing);
+        };
+        test.throws(ClickHouseError) {
+            RoundTrip(shape: Shape.enumeration(1, ["a"], [1])).value(Value.text("z"));
+        };
+        test.throws(ClickHouseError) {
+            RoundTrip(shape: Shape.date).value(Value.date(Date(year: 1969, month: 12, day: 31)));
+        };
+    }
+}
+
+// Writes a value of shape and reads it back, for tests.
+hidden object RoundTrip {
+    has shape is Shape;
+
+    RoundTrip(:shape);
+
+    value(value is Value) is Value {
+        let at = Cell(0);
+        let data = RowBinaryWriting(column: "c").bytes(shape, value);
+        let back = RowBinaryReading(data: data).value(shape, at);
+        confirm at.value() == data.size();
+        back;
+    }
+}
+
+// The name of a value's case, for messages.
+hidden object ValueKind {
+    has value is Value;
+
+    ValueKind(:value);
+
+    string() is string {
+        match value {
+            case Value.nothing: "NULL";
+            case Value.integer(_): "an integer";
+            case Value.decimal(_): "a decimal";
+            case Value.floating(_): "a float";
+            case Value.special(_): "NaN or an infinity";
+            case Value.boolean(_): "a boolean";
+            case Value.text(_): "text";
+            case Value.bytes(_): "bytes";
+            case Value.date(_): "a date";
+            case Value.instant(_): "an instant";
+            case Value.uuid(_): "a UUID";
+            case Value.array(_): "an array";
+            case Value.tuple(_): "a tuple";
+            case Value.map(_, _): "a map";
+        };
+    }
+}
+
+// The first and the end of DateTime64's range, in Unix seconds.
+hidden const DATE_TIME64_FIRST = -2208988800;
+
+hidden const DATE_TIME64_END = 10413792000;
+
+// A value as the text of a `param_*` field: ClickHouse's escaped format at
+// the top, its quoted format inside arrays, tuples and maps.
+hidden object ParameterText {
+    has value is Value;
+
+    ParameterText(:value);
+
+    // The text of the whole parameter.
+    string() is string {
+        match value {
+            case Value.nothing: "\\N";
+            case Value.text(t): self.escaped(t, false);
+            case Value.bytes(b): self.escaped_bytes(b, false);
+            case Value.date(d): d.string();
+            case Value.uuid(u): u.string();
+            case _: self.quoted();
+        };
+    }
+
+    // The text of an item inside an array, tuple or map.
+    quoted() is string {
+        match value {
+            case Value.nothing: "NULL";
+            case Value.integer(n): n.string();
+            case Value.decimal(r): DecimalText(number: r).string();
+            case Value.floating(f): f.string();
+            case Value.special(kind) {
+                match kind {
+                    case FloatSpecial.nan: "nan";
+                    case FloatSpecial.infinity: "inf";
+                    case FloatSpecial.negative_infinity: "-inf";
+                };
+            }
+            case Value.boolean(b): b.string();
+            case Value.text(t): "'" + self.escaped(t, true) + "'";
+            case Value.bytes(b): "'" + self.escaped_bytes(b, true) + "'";
+            case Value.date(d): "'" + d.string() + "'";
+            case Value.instant(i): "'" +
+                DecimalText(number: i.unix_duration()::Span::seconds).string() + "'";
+            case Value.uuid(u): "'" + u.string() + "'";
+            case Value.array(items) {
+                "[" + items.map() -> item {
+                    ParameterText(value: item).quoted();
+                }.join(",") + "]";
+            }
+            case Value.tuple(items) {
+                "(" + items.map() -> item {
+                    ParameterText(value: item).quoted();
+                }.join(",") + if items.size() == 1: ",)" else: ")";
+            }
+            case Value.map(keys, values) {
+                "{" + (0..keys.size()).map() -> k {
+                    ParameterText(value: keys[k]).quoted() + ":" + ParameterText(
+                        value: values[k] else Value.nothing
+                    ).quoted();
+                }.join(",") + "}";
+            }
+        };
+    }
+
+    hidden escaped(text is string, quote is bool) is string {
+        let out = TextBuffer();
+        for text.characters() -> c {
+            let code = c.code();
+            if c == '\\' {
+                out.write("\\\\");
+            }
+            else if c == '\'' && quote {
+                out.write("\\'");
+            }
+            else if c == '\n' {
+                out.write("\\n");
+            }
+            else if c == '\t' {
+                out.write("\\t");
+            }
+            else if c == '\r' {
+                out.write("\\r");
+            }
+            else if code < 32 {
+                out.write("\\x", HexByte(number: code).string());
+            }
+            else {
+                out.write(c.string());
+            }
+        }
+        out.string();
+    }
+
+    hidden escaped_bytes(raw is @byte, quote is bool) is string {
+        let out = TextBuffer();
+        for raw -> b {
+            let code = b.int();
+            if code >= 32 && code < 127 && code != 92 && !(quote && code == 39) {
+                out.write(code.char().string());
+            }
+            else {
+                out.write("\\x", HexByte(number: code).string());
+            }
+        }
+        out.string();
+    }
+
+    test "parameters in escaped and quoted form" {
+        test.is(ParameterText(value: Value.text("a\tb\\c'\n")).string(), "a\\tb\\\\c'\\n");
+        test.is(
+            ParameterText(value: Value.bytes([byte(0), byte(65), byte(255)])).string(),
+            "\\x00A\\xff"
+        );
+        test.is(ParameterText(value: Value.nothing).string(), "\\N");
+        test.is(ParameterText(value: Value.decimal(-1234 / 100)).string(), "-12.34");
+        test.is(ParameterText(value: Value.integer(2.pow(70))).string(), "1180591620717411303424");
+        test.is(
+            ParameterText(
+                value: Value.instant(Instant(Duration(seconds: 1704164645.rat() + 1 / 1000)))
+            ).string(),
+            "'1704164645.001'"
+        );
+        test.is(
+            ParameterText(
+                value: Value.array(
+                    [Value.text("it's"), Value.nothing, Value.special(FloatSpecial.nan)]
+                )
+            ).string(),
+            "['it\\'s',NULL,nan]"
+        );
+        test.is(ParameterText(value: Value.tuple([Value.integer(1)])).string(), "(1,)");
+        test.is(
+            ParameterText(
+                value: Value.map(
+                    [Value.text("k")],
+                    [Value.date(Date(year: 2024, month: 1, day: 2))]
+                )
+            ).string(),
+            "{'k':'2024-01-02'}"
+        );
+        test.throws(ClickHouseError) {
+            ParameterText(value: Value.decimal(1 / 3)).string();
+        };
+    }
+}
+
+// A rat as exact decimal text; ClickHouseError.invalid_argument when it has
+// no finite decimal form, such as 1/3.
+hidden object DecimalText {
+    has number is rat;
+
+    DecimalText(:number);
+
+    string() is string {
+        let places = (0..=80).find() -> k {
+            (number * 10.pow(k).rat()).denominator() == 1;
+        } else throw ClickHouseError.invalid_argument(
+            number.string() + " has no exact decimal form"
+        );
+        let scaled = (number * 10.pow(places).rat()).numerator();
+        let digits = scaled.abs().string();
+        let padded = if digits.length() <= places {
+            (0..(places + 1 - digits.length())).map() -> _ {
+                "0";
+            }.join("") + digits;
+        }
+        else {
+            digits;
+        };
+        let whole = padded.slice(0, padded.length() - places);
+        let sign = if scaled < 0: "-" else: "";
+        if places == 0 {
+            sign + whole;
+        }
+        else {
+            sign + whole + "." + padded.slice(padded.length() - places, padded.length());
+        }
+    }
+
+    test "decimal text" {
+        test.is(DecimalText(number: 1 / 8).string(), "0.125");
+        test.is(DecimalText(number: -5.rat()).string(), "-5");
+        test.is(DecimalText(number: -1 / 100).string(), "-0.01");
+    }
+}
+
+// A byte as two lowercase hexadecimal digits.
+hidden object HexByte {
+    has number is int;
+
+    HexByte(:number);
+
+    string() is string {
+        let digits = "0123456789abcdef".characters();
+        digits[(number / 16).int()].string() + digits[number % 16].string();
+    }
+}
+
+// A table or column name as a backquoted identifier.
+hidden object Identifier {
+    has name is string;
+
+    Identifier(:name);
+
+    string() is string {
+        confirm name.length() > 0
+            else throw ClickHouseError.invalid_argument("an empty identifier");
+        "`" + name.replace("\\", "\\\\").replace("`", "\\`") + "`";
+    }
+
+    test "identifiers are quoted" {
+        test.is(Identifier(name: "a`b\\c").string(), "`a\\`b\\\\c`");
+    }
+}
+
+// A column of a result: its name and its ClickHouse type.
+object Column {
+    has name is string;
+    has kind is string;
+
+    // A column called name of the ClickHouse type kind.
+    Column(:name, :kind);
+
+    // The column's name.
+    name() is string {
+        name;
+    }
+
+    // The column's ClickHouse type as the server spells it, such as
+    // `DateTime64(6, 'Asia/Tokyo')`.
+    type() is string {
+        kind;
+    }
+
+    // `name Type`.
+    string() is string {
+        name + " " + kind;
+    }
+}
+
+// One value of a row, read in the Okkama type it is.
+object Field {
+    has column is string;
+    has value is Value;
+
+    // value of the column called column.
+    Field(:column, :value);
+
+    // The value as it is.
+    value() is Value {
+        value;
+    }
+
+    // Whether it is NULL.
+    absent() is bool {
+        value == Value.nothing;
+    }
+
+    // none when it is NULL, else this field.
+    maybe() is Maybe<Field> {
+        if value == Value.nothing: Maybe<Field>.none else: Maybe.some(self);
+    }
+
+    // An integer column, Int8 to UInt256.
+    int() is int {
+        match value {
+            case Value.integer(n): n;
+            case _: throw self.wrong("an integer");
+        };
+    }
+
+    // A Decimal column (an integer one is read too), exact.
+    rat() is rat {
+        match value {
+            case Value.decimal(r): r;
+            case Value.integer(n): n.rat();
+            case _: throw self.wrong("a decimal");
+        };
+    }
+
+    // A Float column; not_finite for NaN and infinities.
+    float() is float {
+        match value {
+            case Value.floating(f): f;
+            case Value.special(_): throw ClickHouseError.not_finite(column);
+            case _: throw self.wrong("a float");
+        };
+    }
+
+    // A Bool column.
+    boolean() is bool {
+        match value {
+            case Value.boolean(b): b;
+            case _: throw self.wrong("a boolean");
+        };
+    }
+
+    // A String, FixedString, Enum, IPv4 or IPv6 column as text; not_utf8 for
+    // a String that is not UTF-8.
+    text() is string {
+        match value {
+            case Value.text(t): t;
+            case Value.bytes(_): throw ClickHouseError.not_utf8(column);
+            case _: throw self.wrong("text");
+        };
+    }
+
+    // A String or FixedString column as bytes, UTF-8 or not.
+    bytes() is @byte {
+        match value {
+            case Value.bytes(b): b;
+            case Value.text(t): Utf8Encoded(t).bytes();
+            case _: throw self.wrong("bytes");
+        };
+    }
+
+    // A Date or Date32 column.
+    date() is Date {
+        match value {
+            case Value.date(d): d;
+            case _: throw self.wrong("a date");
+        };
+    }
+
+    // A DateTime or DateTime64 column: the moment, whatever the column's zone.
+    instant() is Instant {
+        match value {
+            case Value.instant(i): i;
+            case _: throw self.wrong("an instant");
+        };
+    }
+
+    // A UUID column.
+    uuid() is Uuid {
+        match value {
+            case Value.uuid(u): u;
+            case _: throw self.wrong("a UUID");
+        };
+    }
+
+    // The items of an Array or Tuple column.
+    items() is @Field {
+        let list = match value {
+            case Value.array(a): a;
+            case Value.tuple(t): t;
+            case _: throw self.wrong("an array or tuple");
+        };
+        list.map() -> item {
+            Field(column: column, value: item);
+        };
+    }
+
+    // The keys of a Map column, in the server's order.
+    keys() is @Field {
+        match value {
+            case Value.map(k, _) {
+                k.map() -> item {
+                    Field(column: column, value: item);
+                };
+            }
+            case _: throw self.wrong("a map");
+        };
+    }
+
+    // The values of a Map column, in the order of keys().
+    values() is @Field {
+        match value {
+            case Value.map(_, v) {
+                v.map() -> item {
+                    Field(column: column, value: item);
+                };
+            }
+            case _: throw self.wrong("a map");
+        };
+    }
+
+    hidden wrong(wanted is string) is ClickHouseError {
+        if value == Value.nothing {
+            ClickHouseError.null_value(column);
+        }
+        else {
+            ClickHouseError.wrong_type(column, wanted, ValueKind(value: value).string());
+        }
+    }
+
+    test "fields read their own kind and refuse others" {
+        test.is(Field(column: "n", value: Value.integer(7)).rat(), 7.rat());
+        test.is(
+            test.throws(ClickHouseError) {
+                Field(column: "n", value: Value.nothing).int();
+            },
+            ClickHouseError.null_value("n")
+        );
+        test.is(
+            test.throws(ClickHouseError) {
+                Field(column: "n", value: Value.text("x")).int();
+            },
+            ClickHouseError.wrong_type("n", "an integer", "text")
+        );
+        test.is(
+            test.throws(ClickHouseError) {
+                Field(column: "b", value: Value.bytes([byte(255)])).text();
+            },
+            ClickHouseError.not_utf8("b")
+        );
+        test.ok(Field(column: "m", value: Value.nothing).maybe() == Maybe<Field>.none);
+    }
+}
+
+// A row of a result: its values by column name, read like a record.
+object Row {
+    has columns is @Column;
+    has values is @Value;
+
+    // values of columns, in the same order.
+    Row(:columns, :values);
+
+    // The columns of the row.
+    columns() is @Column {
+        columns;
+    }
+
+    // The values in column order.
+    values() is @Value {
+        values;
+    }
+
+    // The value of the column called name; no_column when there is none.
+    field(name is string) is Field {
+        let index = (0..columns.size()).find() -> k {
+            columns[k].name() == name;
+        } else throw ClickHouseError.no_column(name);
+        Field(column: name, value: values[index]);
+    }
+
+    // The value of name as it is.
+    value(name is string) is Value {
+        self.field(name).value();
+    }
+
+    // Whether name is NULL.
+    absent(name is string) is bool {
+        self.field(name).absent();
+    }
+
+    // An integer column.
+    int(name is string) is int {
+        self.field(name).int();
+    }
+
+    // A Decimal (or integer) column, exact.
+    rat(name is string) is rat {
+        self.field(name).rat();
+    }
+
+    // A Float column.
+    float(name is string) is float {
+        self.field(name).float();
+    }
+
+    // A Bool column.
+    boolean(name is string) is bool {
+        self.field(name).boolean();
+    }
+
+    // A text column.
+    text(name is string) is string {
+        self.field(name).text();
+    }
+
+    // A String column as bytes.
+    bytes(name is string) is @byte {
+        self.field(name).bytes();
+    }
+
+    // A Date or Date32 column.
+    date(name is string) is Date {
+        self.field(name).date();
+    }
+
+    // A DateTime or DateTime64 column.
+    instant(name is string) is Instant {
+        self.field(name).instant();
+    }
+
+    // A UUID column.
+    uuid(name is string) is Uuid {
+        self.field(name).uuid();
+    }
+
+    test "a row reads by name" {
+        let row = Row(
+            columns: [Column(name: "id", kind: "UInt8"), Column(name: "name", kind: "String")],
+            values: [
+                Value.integer(1),
+                Value.text("Ada")
+            ]
+        );
+        test.is(row.int("id"), 1);
+        test.is(row.text("name"), "Ada");
+        test.is(
+            test.throws(ClickHouseError) {
+                row.int("missing");
+            },
+            ClickHouseError.no_column("missing")
+        );
+    }
+}
+
+// An exception text of ClickHouse read into ClickHouseError.server.
+hidden object ServerText {
+    has text is string;
+    has code is Maybe<int>;
+    has query_id is string;
+
+    ServerText(:text, :code, :query_id);
+
+    error() is ClickHouseError {
+        let whole = text.trim();
+        let versionless = self.before_last(whole, " (version ");
+        let named = versionless.ends_with(")") && versionless.contains(" (");
+        let name = if named {
+            let opening = self.last(versionless, " (");
+            versionless.slice(opening + 2, versionless.length() - 1);
+        }
+        else {
+            "";
+        };
+        let body = if named: self.before_last(versionless, " (") else: versionless;
+        let start = match body.find("DB::Exception: ") {
+            case Maybe.some(at): at + 15;
+            case Maybe.none: 0;
+        };
+        let number = match code {
+            case Maybe.some(n): n;
+            case Maybe.none: self.leading_code(whole);
+        };
+        let message = body.slice(start, body.length());
+        ClickHouseError.server(
+            number,
+            name,
+            if message.length() > 4096: message.slice(0, 4096) + "..." else: message,
+            query_id
+        );
+    }
+
+    hidden leading_code(whole is string) is int {
+        if !whole.starts_with("Code: ") {
+            return 0;
+        }
+        let end = whole.find(".") else 0;
+        try? Number(whole.slice(6, end)).int() else 0;
+    }
+
+    // The offset of the last occurrence of part; -1 when there is none.
+    hidden last(whole is string, part is string) is int {
+        let found = (0..(whole.length() - part.length() + 1).max(0)).filter() -> k {
+            whole.slice(k, k + part.length()) == part;
+        };
+        if found.size() > 0: found.last() else: -1;
+    }
+
+    hidden before_last(whole is string, part is string) is string {
+        let at = self.last(whole, part);
+        if at < 0: whole else: whole.slice(0, at);
+    }
+
+    test "exception text" {
+        let error = ServerText(
+            text: "Code: 60. DB::Exception: Table default.x does not exist. (UNKNOWN_TABLE) (version 26.8.54.12 (official build))\n",
+            code: Maybe<int>.none,
+            query_id: "q"
+        ).error();
+        test.is(
+            error,
+            ClickHouseError.server(60, "UNKNOWN_TABLE", "Table default.x does not exist.", "q")
+        );
+        test.is(
+            ServerText(text: "Bad request", code: Maybe.some(400), query_id: "").error(),
+            ClickHouseError.server(400, "", "Bad request", "")
+        );
+    }
+}
+
+// The decoder's position in a streamed result: the head once it came, the
+// bytes of a row not whole yet, the rows ready and how the result ended.
+hidden object StreamState {
+    has marker is @byte;
+    has headed is bool = false;
+    has shapes is @Shape = [];
+    has columns is @Column = [];
+    has pending is @byte = [];
+    has rows is @Row = [];
+    has finished is bool = false;
+    has failure is Maybe<ClickHouseError> = Maybe<ClickHouseError>.none;
+    has received is int = 0;
+    has row_limit is int;
+    has total_limit is int;
+    has query_id is string;
+
+    StreamState(:marker, :row_limit, :total_limit, :query_id);
+
+    // The rows decoded by the last fed().
+    rows() is @Row {
+        rows;
+    }
+
+    // The columns of the result; [] until the head came.
+    columns() is @Column {
+        columns;
+    }
+
+    // Whether the head of the result came.
+    headed() is bool {
+        headed;
+    }
+
+    // Whether the result ended.
+    finished() is bool {
+        finished;
+    }
+
+    // How the result failed after its rows, if it did.
+    failure() is Maybe<ClickHouseError> {
+        failure;
+    }
+
+    // How many bytes the next read should at least ask for.
+    wanted() is int {
+        pending.size().max(65536);
+    }
+
+    // The state after chunk; an empty chunk ends the result.
+    fed(chunk is @byte) is ^StreamState {
+        let last_chunk = chunk.size() == 0;
+        let total = received + chunk.size();
+        confirm total_limit == 0 || total <= total_limit
+            else throw ClickHouseError.too_large(total_limit);
+        let data = pending + chunk;
+        let marked = if marker.size() == 0: -1 else: ByteSearch(source: data, pattern: marker).from(
+            0
+        );
+        let limit = if marked >= 0 {
+            marked;
+        }
+        else if last_chunk || marker.size() == 0 {
+            data.size();
+        }
+        else {
+            (data.size() - marker.size() + 1).max(0);
+        };
+        let usable = data.slice(0, limit);
+        let reading = RowBinaryReading(data: usable);
+        let at = Cell(0);
+        let head = if headed {
+            Maybe<@@string>.none;
+        }
+        else {
+            try {
+                Maybe.some(reading.head(at));
+            }
+            catch Short.data {
+                at.replace(0);
+                Maybe<@@string>.none;
+            };
+        };
+        let now_shapes = match head {
+            case Maybe.some(parts) {
+                (0..parts[0].size()).map() -> k {
+                    TypeText(parts[1][k]).shape(parts[0][k]);
+                };
+            }
+            case Maybe.none: shapes;
+        };
+        let now_columns = match head {
+            case Maybe.some(parts) {
+                (0..parts[0].size()).map() -> k {
+                    Column(name: parts[0][k], kind: parts[1][k]);
+                };
+            }
+            case Maybe.none: columns;
+        };
+        let now_headed = headed || head != Maybe<@@string>.none;
+        let empty is @Row = [];
+        let found = Cell(empty);
+        if now_headed && now_shapes.size() > 0 {
+            loop {
+                let start = at.value();
+                last if start >= usable.size();
+                let row = try {
+                    Maybe.some(reading.row(now_shapes, at));
+                }
+                catch Short.data {
+                    at.replace(start);
+                    Maybe<@Value>.none;
+                };
+                match row {
+                    case Maybe.some(values) {
+                        found.replace(found.value() + [Row(columns: now_columns, values: values)]);
+                    }
+                    case Maybe.none {
+                        last;
+                    }
+                }
+            }
+        }
+        let used = at.value();
+        let rest = data.slice(used, data.size());
+        confirm marked >= 0 || rest.size() <= row_limit
+            else throw ClickHouseError.too_large(row_limit);
+        ^received = total;
+        ^headed = now_headed;
+        ^shapes = now_shapes;
+        ^columns = now_columns;
+        ^rows = found.value();
+        ^pending = rest;
+        if last_chunk {
+            ^finished = true;
+            if marked >= 0 {
+                ^failure = Maybe.some(
+                    self.exception(data.slice(marked + marker.size(), data.size()))
+                );
+            }
+            else if rest.size() > 0 && now_shapes.size() > 0 {
+                ^failure = Maybe.some(ClickHouseError.protocol("the result ended inside a row"));
+            }
+            else if !now_headed && used < data.size() {
+                ^failure = Maybe.some(ClickHouseError.protocol("the result ended inside its head"));
+            }
+        }
+    }
+
+    // The exception after the marker: its text, then a line `<size> <tag>`.
+    hidden exception(block is @byte) is ClickHouseError {
+        let text = try {
+            ByteRange(source: block, start: 0, end: block.size()).text();
+        }
+        catch failure is InvalidUtf8 {
+            "an exception that is not UTF-8";
+        };
+        let lines = text.split("\n");
+        let kept = if lines.size() > 1: lines.take(lines.size() - 1) else: lines;
+        ServerText(text: kept.join("\n"), code: Maybe<int>.none, query_id: query_id).error();
+    }
+
+    test "rows arrive in pieces and the exception after them" {
+        let marker = Utf8Encoded("\r\n__exception__\r\ntag\r\n").bytes();
+        let head = [byte(1), byte(1), byte(97), byte(5)] + Utf8Encoded("UInt8").bytes();
+        let start = StreamState(marker: marker, row_limit: 100, total_limit: 0, query_id: "q");
+        let first = start.fed(head.take(3));
+        test.ok(!first.headed());
+        // Fewer bytes than the marker are held back: they might start it.
+        let second = first.fed(head.drop(3) + [byte(7), byte(8)]);
+        test.ok(!second.headed());
+        let third = second.fed(
+            marker + Utf8Encoded(
+                "Code: 395. DB::Exception: boom. (X) (version 1)\n42 tag\r\n__exception__\r\n"
+            ).bytes()
+        );
+        test.ok(third.headed());
+        test.is(
+            third.rows().map() -> row {
+                row.int("a");
+            },
+            [7, 8]
+        );
+        let ended = third.fed([]);
+        test.ok(ended.finished());
+        test.is(ended.failure(), Maybe.some(ClickHouseError.server(395, "X", "boom.", "q")));
+    }
+
+    test "a result cut inside a row is a protocol error" {
+        let head = [byte(1), byte(1), byte(97), byte(6)] + Utf8Encoded("UInt16").bytes();
+        let ended = StreamState(marker: [], row_limit: 100, total_limit: 0, query_id: "q").fed(
+            head + [byte(1)]
+        ).fed([]);
+        test.is(
+            ended.failure(),
+            Maybe.some(ClickHouseError.protocol("the result ended inside a row"))
+        );
+    }
+}
+
+// Rows an insert pulls one at a time: the values of one row in the order of
+// the insert's columns, none at the end.
+role RowSource {
+    // The next row; none when there are no more.
+    async next() is Maybe<@Value>;
+}
+
+// The rows of an array as a RowSource.
+object ArrayRows does RowSource {
+    has rows is @@Value;
+    has position is Atomic<int> = Atomic(0);
+
+    // Hands out rows in order.
+    ArrayRows(:rows);
+
+    // The next row; none after the last.
+    async next() is Maybe<@Value> {
+        let at = position.value();
+        if at >= rows.size() {
+            return Maybe<@Value>.none;
+        }
+        position.replace(at + 1);
+        Maybe.some(rows[at]);
+    }
+}
+
+// What ClickHouse reported about a statement it finished
+// (X-ClickHouse-Summary).
+object Summary {
+    has query_id is string;
+    has read_rows is int;
+    has written_rows is int;
+    has result_rows is int;
+
+    // The counts of query_id.
+    Summary(:query_id, :read_rows, :written_rows, :result_rows);
+
+    // The statement's query id.
+    query_id() is string {
+        query_id;
+    }
+
+    // Rows the statement read.
+    read_rows() is int {
+        read_rows;
+    }
+
+    // Rows the statement wrote.
+    written_rows() is int {
+        written_rows;
+    }
+
+    // Rows in its result.
+    result_rows() is int {
+        result_rows;
+    }
+}
+
+// What an insert stored: its rows, in how many batches, under which id. The
+// batch with number n (from 1) ran as query `insert_id-n`.
+object Inserted {
+    has insert_id is string;
+    has rows is int;
+    has batches is int;
+
+    // rows stored in batches under insert_id.
+    Inserted(:insert_id, :rows, :batches);
+
+    // The id the batches' query ids start with.
+    insert_id() is string {
+        insert_id;
+    }
+
+    // Rows stored.
+    rows() is int {
+        rows;
+    }
+
+    // INSERT statements sent.
+    batches() is int {
+        batches;
+    }
+}
+
+// A result read as it arrives: the columns at once, then one row at a time
+// with `for await`. It holds one chunk and one partial row, never the whole
+// result. Closing it (or the end of its scope) drops the connection; for a
+// SELECT the server then cancels the query. ClickHouse.kill stops any query
+// on the server.
+object RowStream {
+    has reading is BodyReading;
+    has query_id is string;
+    has state is Atomic<StreamState>;
+    has position is Atomic<int> = Atomic(0);
+
+    // The rows of reading for query_id. marker starts the server's exception
+    // block (X-ClickHouse-Exception-Tag); a row may have row_limit bytes, the
+    // whole result total_limit (0: no limit).
+    RowStream(
+        reading is BodyReading,
+        query_id is string,
+        marker is @byte,
+        row_limit is int,
+        total_limit is int
+    ) {
+        self.reading = reading;
+        self.query_id = query_id;
+        state = Atomic(
+            StreamState(
+                marker: marker,
+                row_limit: row_limit,
+                total_limit: total_limit,
+                query_id: query_id
+            )
+        );
+    }
+
+    // The query id of the statement.
+    query_id() is string {
+        query_id;
+    }
+
+    // The columns of the result, names and ClickHouse types.
+    columns() is @Column {
+        state.value().columns();
+    }
+
+    // The next row; none at the end. An exception the server raised while it
+    // streamed is thrown after the rows that came before it.
+    async next() is Maybe<Row> {
+        loop {
+            let current = state.value();
+            let ready = current.rows();
+            let at = position.value();
+            if at < ready.size() {
+                position.replace(at + 1);
+                return Maybe.some(ready[at]);
+            }
+            if current.finished() {
+                match current.failure() {
+                    case Maybe.some(failure) {
+                        throw failure;
+                    }
+                    case Maybe.none {
+                        return Maybe<Row>.none;
+                    }
+                }
+            }
+            await self.fill();
+        }
+    }
+
+    // Reads until the head of the result came; the stream's first step.
+    async opened() is void {
+        loop {
+            let current = state.value();
+            last if current.headed() || current.finished();
+            await self.fill();
+        }
+        match state.value().failure() {
+            case Maybe.some(failure) {
+                throw failure;
+            }
+            case Maybe.none {}
+        }
+    }
+
+    // Whether it was closed.
+    closed() is bool {
+        reading.closed();
+    }
+
+    // Stops reading and drops the connection; idempotent.
+    close() is void {
+        reading.close();
+    }
+
+    destroy {
+        reading.close();
+    }
+
+    // Reads at least what the state wants (doubling for a large row), feeds it.
+    hidden async fill() is void {
+        let current = state.value();
+        let chunk = await Guarded(origin: self.gathered([], current.wanted()), query_id: query_id)
+            .outcome();
+        position.replace(0);
+        state.replace(current.fed(chunk));
+    }
+
+    hidden async gathered(collected is @byte, wanted is int) is @byte {
+        let more = await reading.bytes(wanted - collected.size());
+        if more.size() == 0 || collected.size() + more.size() >= wanted {
+            collected + more;
+        }
+        else {
+            await self.gathered(collected + more, wanted);
+        }
+    }
+}
+
+// Translates the HTTP client's failures into ClickHouseError, by what they
+// say about the statement.
+hidden object Guarded<T> {
+    has origin is Future<T>;
+    has query_id is string;
+
+    Guarded(:origin, :query_id);
+
+    async outcome() is T {
+        try {
+            await origin;
+        }
+        catch failure is ClickHouseError {
+            throw failure;
+        }
+        catch HttpTimeout.phase(phase) {
+            if phase == "connection" {
+                throw ClickHouseError.connect_failed("connect timeout");
+            }
+            throw ClickHouseError.timeout(phase, query_id);
+        }
+        catch NetworkFailure.detailed(operation, _, message) {
+            if operation == NetworkOperation.resolving || operation == NetworkOperation.connecting {
+                throw ClickHouseError.connect_failed(message);
+            }
+            throw ClickHouseError.disconnected(message, query_id);
+        }
+        catch TlsFailure.detailed(phase, reason) {
+            if phase == TlsPhase.handshaking || phase == TlsPhase.verifying {
+                throw ClickHouseError.connect_failed("TLS: " + reason);
+            }
+            throw ClickHouseError.disconnected("TLS: " + reason, query_id);
+        }
+        catch failure is ClientClosed {
+            throw ClickHouseError.closed;
+        }
+        catch failure is HttpStaleConnection {
+            throw ClickHouseError.disconnected("the connection closed before the answer", query_id);
+        }
+    }
+}
+
+// The client: a pool of HTTP connections to one ClickHouse server with the
+// credentials, database, settings and limits every statement uses.
+//
+// `url` is `http://host:8123` or `https://host:8443` (a path prefix is kept);
+// `ca` is the PEM of the CA that signed the server's certificate, empty for
+// the system's roots. `timeout` bounds a statement: it is sent as
+// `max_execution_time` and, with 10 seconds of grace, bounds the wait for the
+// answer and every pause in it. `settings` go with every statement;
+// `compression` asks for gzip answers. A row of a result may be at most
+// `max_row_bytes` long.
+object ClickHouse {
+    has base is UrlParts;
+    has user is string;
+    has password is string;
+    has database is string;
+    has settings is %string:string;
+    has seconds is int;
+    has compression is bool;
+    has max_row_bytes is int;
+    has http is HttpClient;
+
+    // A client of the server at url; invalid_config for a URL that is not
+    // http(s), carries credentials or a query, or a ca that is not PEM.
+    ClickHouse(
+        url is string = "http://localhost:8123",
+        user is string = "default",
+        password is string = "",
+        database is string = "default",
+        ca is string = "",
+        settings is %string:string = [:],
+        timeout is Duration = Duration(seconds: 300.rat()),
+        connect_timeout is Duration = Duration(seconds: 10.rat()),
+        compression is bool = false,
+        max_row_bytes is int = 67108864,
+        connections is int = 8
+    ) {
+        let parts = try {
+            ParsedUrl(url).parts();
+        }
+        catch failure is Error {
+            throw ClickHouseError.invalid_config("url is not a URL");
+        };
+        let scheme = parts::Parts::scheme;
+        confirm scheme == "http" || scheme == "https"
+            else throw ClickHouseError.invalid_config(
+                "url must be http:// or https://"
+            );
+        confirm parts::Parts::userinfo == Maybe<string>.none
+            else throw ClickHouseError.invalid_config(
+                "credentials belong in user: and password:, not in the URL"
+            );
+        confirm parts::Parts::query == Maybe<string>.none
+            && parts::Parts::fragment == Maybe<string>.none
+            else throw ClickHouseError.invalid_config(
+                "url must not have a query or fragment; use settings:"
+            );
+        confirm parts::Parts::host != Maybe<string>.none
+            else throw ClickHouseError.invalid_config("url has no host");
+        let span = timeout::Span::seconds;
+        confirm span > 0.rat()
+            else throw ClickHouseError.invalid_config("timeout must be positive");
+        confirm max_row_bytes > 0
+            else throw ClickHouseError.invalid_config("max_row_bytes must be positive");
+        let trust is TrustStore = if ca == "" {
+            SystemTrustStore();
+        }
+        else {
+            try {
+                PemTrustStore(ca);
+            }
+            catch failure is Error {
+                throw ClickHouseError.invalid_config("ca is not a PEM certificate");
+            };
+        };
+        let grace = Duration(seconds: span + 10.rat());
+        let path = parts::Parts::path;
+        base = if path.ends_with("/"): parts else: parts.path_replaced(path + "/");
+        self.user = user;
+        self.password = password;
+        self.database = database;
+        self.settings = settings;
+        seconds = (if span.denominator() == 1: span.int() else: span.int() + 1);
+        self.compression = compression;
+        self.max_row_bytes = max_row_bytes;
+        http = HttpClient(
+            trust: trust,
+            endpoints: AllEndpoints(),
+            limits: HttpLimits(header_bytes: 65536, line_bytes: 16384, body_bytes: 16777216),
+            timeouts: ClientTimeouts(connection: connect_timeout, headers: grace, body_idle: grace),
+            connections: connections
+        );
+    }
+
+    // Whether the server answers /ping.
+    async ping() is bool {
+        let url = base.joined("ping").string();
+        let page = await Guarded(origin: http.get(url), query_id: "").outcome();
+        let text = await Guarded(origin: page.text(), query_id: "").outcome();
+        page::Head::code == 200 && text.trim() == "Ok.";
+    }
+
+    // Runs a statement that returns no rows (DDL, INSERT ... SELECT, ALTER,
+    // SYSTEM ...) and waits for it to end; its summary. Parameters fill the
+    // `{name:Type}` placeholders; settings add to the client's.
+    async execute(
+        sql is string,
+        parameters is %string:Value = [:],
+        settings is %string:string = [:],
+        query_id is string = ""
+    ) is Summary {
+        let id = self.identified(query_id);
+        let page = await self.sent(
+            sql: sql,
+            data: Maybe<@byte>.none,
+            parameters: parameters,
+            settings: settings,
+            query_id: id
+        );
+        let reading = page.reading();
+        defer reading.close();
+        await Guarded(origin: self.drained(reading), query_id: id).outcome();
+        self.summary(page, id);
+    }
+
+    // All rows of a query, held in memory; too_large beyond max_bytes of
+    // RowBinary (64 MiB by default). Use stream for large results.
+    async rows(
+        sql is string,
+        parameters is %string:Value = [:],
+        settings is %string:string = [:],
+        query_id is string = "",
+        max_bytes is int = 67108864
+    ) is @Row {
+        let stream = await self.opened(sql, parameters, settings, query_id, max_bytes);
+        let empty is @Row = [];
+        let all = Atomic(empty);
+        for await stream -> row {
+            all.replace(all.value() + [row]);
+        }
+        all.value();
+    }
+
+    // A query whose rows are read as they arrive: the columns at once, the
+    // rows with `for await`. Memory stays at one chunk and one row.
+    async stream(
+        sql is string,
+        parameters is %string:Value = [:],
+        settings is %string:string = [:],
+        query_id is string = ""
+    ) is RowStream {
+        await self.opened(sql, parameters, settings, query_id, 0);
+    }
+
+    // Inserts rows into table (of database, the client's by default) in
+    // batches of at most batch_rows rows and batch_bytes bytes, one INSERT
+    // each. columns name the values of a row in order; [] means every column
+    // that takes an insert. A value is checked against its column's type
+    // before anything is sent; InsertFailed says what was stored.
+    async insert(
+        table is string,
+        rows is @@Value,
+        columns is @string = [],
+        database is string = "",
+        batch_rows is int = 100000,
+        batch_bytes is int = 16777216
+    ) is Inserted {
+        await self.insert(
+            table: table,
+            rows: ArrayRows(rows: rows),
+            columns: columns,
+            database: database,
+            batch_rows: batch_rows,
+            batch_bytes: batch_bytes
+        );
+    }
+
+    // The same with rows pulled from source as the batches fill, so a stream
+    // of any length is inserted in bounded memory.
+    async insert(
+        table is string,
+        rows is RowSource,
+        columns is @string = [],
+        database is string = "",
+        batch_rows is int = 100000,
+        batch_bytes is int = 16777216
+    ) is Inserted {
+        confirm batch_rows > 0 && batch_bytes > 0
+            else throw ClickHouseError.invalid_argument(
+                "batch_rows and batch_bytes must be positive"
+            );
+        let target = Identifier(name: if database == "": self.database else: database).string() +
+            "." + Identifier(name: table).string();
+        let described = await self.rows("DESCRIBE TABLE " + target);
+        let insertable = described.filter() -> row {
+            let kind = row.text("default_type");
+            kind != "MATERIALIZED" && kind != "ALIAS";
+        };
+        let chosen = if columns.size() == 0 {
+            insertable.map() -> row {
+                row.text("name");
+            };
+        }
+        else {
+            columns;
+        };
+        let shapes = chosen.map() -> name {
+            let row = described.find() -> candidate {
+                candidate.text("name") == name;
+            } else throw ClickHouseError.invalid_argument("no column " + name + " in " + table);
+            TypeText(row.text("type")).shape(name);
+        };
+        let sql = "INSERT INTO " + target + " (" + chosen.map() -> name {
+            Identifier(name: name).string();
+        }.join(", ") + ") FORMAT RowBinary";
+        let insert_id = self.identified("");
+        let committed = Atomic(0);
+        let batches = Atomic(0);
+        loop {
+            let batch = try {
+                await InsertBatch(
+                    source: rows,
+                    shapes: shapes,
+                    columns: chosen,
+                    max_rows: batch_rows,
+                    max_bytes: batch_bytes
+                ).filled();
+            }
+            catch failure is ClickHouseError {
+                throw InsertFailed.not_inserted(committed.value(), failure);
+            };
+            last if batch.rows() == 0;
+            let id = insert_id + "-" + (batches.value() + 1).string();
+            try {
+                await self.execute_insert(sql, batch.bytes(), id);
+            }
+            catch failure is ClickHouseError {
+                throw self.insert_failure(failure, committed.value(), batch.rows(), id);
+            }
+            committed.replace(committed.value() + batch.rows());
+            batches.replace(batches.value() + 1);
+            last if batch.ended();
+        }
+        Inserted(insert_id: insert_id, rows: committed.value(), batches: batches.value());
+    }
+
+    // Stops query_id on the server (KILL QUERY ... SYNC); whether it was
+    // running.
+    async kill(query_id is string) is bool {
+        let killed = await self.rows(
+            "KILL QUERY WHERE query_id = {id:String} SYNC",
+            ["id": Value.text(query_id)]
+        );
+        killed.size() > 0;
+    }
+
+    // Whether query_id is running on the server (system.processes).
+    async running(query_id is string) is bool {
+        let found = await self.rows(
+            "SELECT count() AS n FROM system.processes WHERE query_id = {id:String}",
+            ["id": Value.text(query_id)]
+        );
+        found[0].int("n") > 0;
+    }
+
+    // Whether it was closed.
+    closed() is bool {
+        http.closed();
+    }
+
+    // Closes every connection; closed after. Idempotent.
+    close() is void {
+        http.close();
+    }
+
+    destroy {
+        http.close();
+    }
+
+    hidden async opened(
+        sql is string,
+        parameters is %string:Value,
+        settings is %string:string,
+        query_id is string,
+        max_bytes is int
+    ) is RowStream {
+        let id = self.identified(query_id);
+        let page = await self.sent(
+            sql: sql,
+            data: Maybe<@byte>.none,
+            parameters: parameters,
+            settings: settings,
+            query_id: id
+        );
+        let format = page::Head::headers.maybe("X-ClickHouse-Format")
+            .text() else "RowBinaryWithNamesAndTypes";
+        confirm format == "RowBinaryWithNamesAndTypes"
+            else throw ClickHouseError.protocol(
+                "the statement chose FORMAT " + format + "; leave FORMAT out"
+            );
+        let tag = page::Head::headers.maybe("X-ClickHouse-Exception-Tag").text() else "";
+        let marker is @byte = if tag == "" {
+            [];
+        }
+        else {
+            Utf8Encoded("\r\n__exception__\r\n" + tag + "\r\n").bytes();
+        };
+        let stream = RowStream(
+            reading: page.reading(),
+            query_id: id,
+            marker: marker,
+            row_limit: max_row_bytes,
+            total_limit: max_bytes
+        );
+        await stream.opened();
+        stream;
+    }
+
+    hidden async execute_insert(sql is string, data is @byte, query_id is string) is void {
+        let page = await self.sent(
+            sql: sql,
+            data: Maybe.some(data),
+            parameters: [:],
+            settings: [:],
+            query_id: query_id,
+            extra: [QueryParameter(name: "insert_deduplication_token", value: query_id)]
+        );
+        let reading = page.reading();
+        defer reading.close();
+        await Guarded(origin: self.drained(reading), query_id: query_id).outcome();
+    }
+
+    hidden insert_failure(
+        failure is ClickHouseError,
+        committed is int,
+        rows is int,
+        query_id is string
+    ) is InsertFailed {
+        match failure {
+            case ClickHouseError.timeout(_, _): InsertFailed.uncertain(
+                committed,
+                rows,
+                query_id,
+                failure
+            );
+            case ClickHouseError.disconnected(_, _): InsertFailed.uncertain(
+                committed,
+                rows,
+                query_id,
+                failure
+            );
+            case _: InsertFailed.not_inserted(committed, failure);
+        };
+    }
+
+    // Sends a statement: sql in the body, or, with data, sql in the URL and
+    // data in the body. Throws the server's exception for a status other
+    // than 200.
+    hidden async sent(
+        sql is string,
+        data is Maybe<@byte>,
+        parameters is %string:Value,
+        settings is %string:string,
+        query_id is string,
+        extra is @QueryParameter = []
+    ) is ClientResponse {
+        let merged = self.settings + settings;
+        for merged.keys() -> name {
+            confirm SettingName(name: name).acceptable()
+                else throw ClickHouseError.invalid_argument(
+                    "setting " + name + " is not a ClickHouse setting name the client lets through"
+                );
+        }
+        for parameters.keys() -> name {
+            confirm SettingName(name: name).word()
+                else throw ClickHouseError.invalid_argument(
+                    "parameter name " + name + " is not a word"
+                );
+        }
+        let reading = data == Maybe<@byte>.none;
+        let fixed is @QueryParameter = [
+            QueryParameter(name: "database", value: database),
+            QueryParameter(name: "query_id", value: query_id)
+        ];
+        let framing is @QueryParameter = if reading {
+            [
+                QueryParameter(name: "default_format", value: "RowBinaryWithNamesAndTypes"),
+                QueryParameter(name: "cancel_http_readonly_queries_on_client_close", value: "1")
+            ];
+        }
+        else {
+            [
+                QueryParameter(name: "query", value: sql),
+                QueryParameter(name: "wait_end_of_query", value: "1")
+            ];
+        };
+        let limits is @QueryParameter = if merged.has("max_execution_time") {
+            [];
+        }
+        else {
+            [QueryParameter(name: "max_execution_time", value: seconds.string())];
+        };
+        let packing is @QueryParameter = if compression {
+            [QueryParameter(name: "enable_http_compression", value: "1")];
+        }
+        else {
+            [];
+        };
+        let chosen = merged.keys().map() -> name {
+            QueryParameter(name: name, value: merged[name]);
+        };
+        let values = parameters.keys().map() -> name {
+            QueryParameter(
+                name: "param_" + name,
+                value: ParameterText(value: parameters[name]).string()
+            );
+        };
+        let url = base.query_appended(
+            QueryParameters(fixed + framing + extra + limits + packing + chosen + values)
+        ).string();
+        let headers = Headers(
+            Header(name: "X-ClickHouse-User", value: user),
+            Header(name: "X-ClickHouse-Key", value: password)
+        );
+        let body = match data {
+            case Maybe.some(bytes): BytesBody(bytes: bytes);
+            case Maybe.none: BytesBody(
+                bytes: Utf8Encoded(sql).bytes(),
+                media_type: "text/plain; charset=utf-8"
+            );
+        };
+        let request = Request(url: url, method: Method.post, content: body, headers: headers);
+        let page = await Guarded(origin: http.response(request), query_id: query_id).outcome();
+        if page::Head::code != 200 {
+            let text = await Guarded(origin: page.text(), query_id: query_id).outcome();
+            let code = page::Head::headers.maybe("X-ClickHouse-Exception-Code").int();
+            throw ServerText(text: text, code: code, query_id: query_id).error();
+        }
+        page;
+    }
+
+    // Reads a body to its end. With wait_end_of_query the status already
+    // told how the statement ended.
+    hidden async drained(reading is BodyReading) is int {
+        let total = Atomic(0);
+        loop {
+            let chunk = await reading.bytes(65536);
+            last if chunk.size() == 0;
+            total.replace(total.value() + chunk.size());
+        }
+        total.value();
+    }
+
+    hidden summary(page is ClientResponse, query_id is string) is Summary {
+        let text = page::Head::headers.maybe("X-ClickHouse-Summary").text() else "{}";
+        let root = try {
+            ParsedJson(text).root();
+        }
+        catch failure is Error {
+            throw ClickHouseError.protocol("X-ClickHouse-Summary is not JSON");
+        };
+        let count = (name is string) is int {
+            try? Number(root.maybe(name).text() else "0").int() else 0;
+        };
+        Summary(
+            query_id: page::Head::headers.maybe("X-ClickHouse-Query-Id").text() else query_id,
+            read_rows: count("read_rows"),
+            written_rows: count("written_rows"),
+            result_rows: count("result_rows")
+        );
+    }
+
+    hidden identified(query_id is string) is string {
+        if query_id != "" {
+            return query_id;
+        }
+        Uuid4s(random: SecureRandom()).sample().string();
+    }
+}
+
+// One batch of an insert: rows pulled from a source and written as RowBinary
+// until the batch is full or the source ends.
+hidden object InsertBatch {
+    has source is RowSource;
+    has shapes is @Shape;
+    has columns is @string;
+    has max_rows is int;
+    has max_bytes is int;
+
+    InsertBatch(:source, :shapes, :columns, :max_rows, :max_bytes);
+
+    async filled() is FilledBatch {
+        let buffer = ByteBuffer();
+        defer buffer.closing().close();
+        let count = Atomic(0);
+        let size = Atomic(0);
+        let ended = loop {
+            last false if count.value() >= max_rows || size.value() >= max_bytes;
+            let pulled = await source.next();
+            match pulled {
+                case Maybe.some(values) {
+                    let row = self.row(values, count.value());
+                    buffer.writing().write(row);
+                    count.replace(count.value() + 1);
+                    size.replace(size.value() + row.size());
+                }
+                case Maybe.none {
+                    last true;
+                }
+            }
+        };
+        FilledBatch(bytes: buffer.content().bytes(), rows: count.value(), ended: ended);
+    }
+
+    hidden row(values is @Value, index is int) is @byte {
+        confirm values.size() == shapes.size()
+            else throw ClickHouseError.invalid_argument(
+                "a row has " + values.size().string() + " values for " + shapes.size().string() +
+                    " columns"
+            );
+        let empty is @byte = [];
+        (0..values.size()).reduce(empty) -> all, k {
+            all + RowBinaryWriting(column: columns[k]).bytes(shapes[k], values[k]);
+        };
+    }
+}
+
+// A batch's bytes, its row count and whether the source ended with it.
+hidden object FilledBatch {
+    has bytes is @byte;
+    has rows is int;
+    has ended is bool;
+
+    FilledBatch(:bytes, :rows, :ended);
+
+    bytes() is @byte {
+        bytes;
+    }
+
+    rows() is int {
+        rows;
+    }
+
+    ended() is bool {
+        ended;
+    }
+}
+
+// A setting or parameter name, checked before it goes into a URL.
+hidden object SettingName {
+    has name is string;
+
+    SettingName(:name);
+
+    // Letters, digits and `_`, not starting with a digit.
+    word() is bool {
+        let characters = name.characters();
+        characters.size() > 0
+            && characters.all() -> c {
+                let code = c.code();
+                code >= 65 && code <= 90
+                    || code >= 97 && code <= 122
+                    || code >= 48 && code <= 57
+                    || c == '_';
+            }
+            && !(characters[0].code() >= 48 && characters[0].code() <= 57);
+    }
+
+    // A word the client does not set itself.
+    acceptable() is bool {
+        self.word()
+            && !name.starts_with("param_")
+            && ![
+                "query",
+                "query_id",
+                "database",
+                "default_format",
+                "user",
+                "password",
+                "quota_key",
+                "session_id",
+                "wait_end_of_query",
+                "cancel_http_readonly_queries_on_client_close",
+                "enable_http_compression",
+                "insert_deduplication_token"
+            ].contains(name);
+    }
+
+    test "setting names" {
+        test.ok(SettingName(name: "max_threads").acceptable());
+        test.ok(!SettingName(name: "query_id").acceptable());
+        test.ok(!SettingName(name: "param_x").acceptable());
+        test.ok(!SettingName(name: "a&b").word());
+        test.ok(!SettingName(name: "1a").word());
+    }
+}
