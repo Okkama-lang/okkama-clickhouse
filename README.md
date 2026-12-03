@@ -10,7 +10,7 @@ not published to any registry.
 License: not chosen yet. The owner has not picked a license for this repository; until he does,
 no license is granted. Do not add one without his decision.
 
-CI: <!-- ci-link -->see the Actions tab of this repository<!-- /ci-link -->
+CI: [![CI](https://github.com/Okkama-lang/okkama-clickhouse/actions/workflows/ci.yml/badge.svg?branch=work/clickhouse-package)](https://github.com/Okkama-lang/okkama-clickhouse/actions/workflows/ci.yml) — first full run on this branch: [47230263279](https://github.com/Okkama-lang/okkama-clickhouse/actions/runs/47230263279) (push) and [47230273318](https://github.com/Okkama-lang/okkama-clickhouse/actions/runs/47230273318) (pull request), both jobs green with every suite run.
 
 ## Requirements and compatibility
 
