@@ -3,13 +3,14 @@ module types;
 // Live: every supported type through insert and select, as parameters, and
 // as the server computes it; values compared exactly.
 
-import "pkg/clickhouse/src/clickhouse" take ClickHouse, Value, FloatSpecial, Row;
+import "pkg/clickhouse/src/clickhouse" take Value, FloatSpecial;
 import "support" take TestServer;
 import "time/date" take Date;
 import "time/clock" take Instant;
 import "time/duration" take Duration;
 import "uuid/value" take UuidText;
 
+// The columns of the test table, one or more of each supported type.
 const COLUMNS = "i8 Int8, i16 Int16, i32 Int32, i64 Int64, i128 Int128, i256 Int256, " +
     "u8 UInt8, u16 UInt16, u32 UInt32, u64 UInt64, u128 UInt128, u256 UInt256, " +
     "f32 Float32, f64 Float64, bf BFloat16, " +
@@ -23,6 +24,7 @@ const COLUMNS = "i8 Int8, i16 Int16, i32 Int32, i64 Int64, i128 Int128, i256 Int
 
 // Values of one row of the table above, at the edges of each type.
 object Edges {
+    // The edge values.
     Edges();
 
     // The smallest values, or the first of each range.

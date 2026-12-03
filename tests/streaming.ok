@@ -136,6 +136,31 @@ async test "compressed answers stream to the same rows" {
     test.is(lengths.value(), expected[0].int("l"));
 }
 
+// Sums computed by the server on a shared client.
+object Summer {
+    has db is ClickHouse;
+
+    // On db.
+    Summer(:db);
+
+    // The sum of 0 to n - 1.
+    async sum(n is int) is int {
+        let rows = await db.rows(
+            "SELECT sum(number) AS s FROM numbers({n:UInt64})",
+            ["n": Value.integer(n)]
+        );
+        rows[0].int("s");
+    }
+}
+
+async test "tasks share one client" {
+    let db = TestServer().client();
+    let a = spawn Summer(db: db).sum(1000);
+    let b = spawn Summer(db: db).sum(2000);
+    let c = spawn Summer(db: db).sum(3000);
+    test.is([await a, await b, await c], [499500, 1999000, 4498500]);
+}
+
 main() is int {
     0;
 }

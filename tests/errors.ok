@@ -32,7 +32,7 @@ object Outcome {
         let count = Atomic(0);
         try {
             let stream = await db.stream(sql);
-            for await stream -> row {
+            for await stream -> _row {
                 count.replace(count.value() + 1);
             }
             Streamed(rows: count.value(), failure: Maybe<ClickHouseError>.none);

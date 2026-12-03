@@ -5,7 +5,7 @@ module cancel;
 // on the server; a write keeps running there until ClickHouse.kill stops it.
 // system.processes tells which.
 
-import "pkg/clickhouse/src/clickhouse" take ClickHouse, ClickHouseError, Value;
+import "pkg/clickhouse/src/clickhouse" take ClickHouse, ClickHouseError;
 import "support" take TestServer;
 import "time/clock" take SystemClock;
 import "time/duration" take Duration;
@@ -48,6 +48,7 @@ object Processes {
 
 // Runs one statement on its own client, to be cancelled.
 object Victim {
+    // A victim with its own client.
     Victim();
 
     // A SELECT that never ends on its own.

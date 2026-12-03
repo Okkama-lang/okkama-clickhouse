@@ -9,8 +9,8 @@
 #
 #     . scripts/test-env.sh && scripts/server-up.sh && scripts/okkama-tests.sh [suite...]
 #
-# OKKAMA_CLICKHOUSE_CHECK_ONLY=1 stops after `blade sync` and type-checks the
-# quickstart and the suites against the installed package (no server).
+# OKKAMA_CLICKHOUSE_CHECK_ONLY=1 stops after `blade sync` and type-checks and
+# lints the quickstart and the suites against the installed package (no server).
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 . "$here/scripts/test-env.sh"
@@ -40,8 +40,9 @@ cp "$here"/tests/*.ok tests/
 blade sync
 if [[ "${OKKAMA_CLICKHOUSE_CHECK_ONLY:-}" == 1 ]]; then
     for f in src/main.ok tests/*.ok; do
-        echo "== okkama check $f"
+        echo "== okkama check + lint $f"
         okkama check "$f"
+        okkama lint "$f"
     done
     exit 0
 fi
