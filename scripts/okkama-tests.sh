@@ -4,7 +4,7 @@
 # its output, then runs every live suite in tests/ with `okkama run -t`.
 # The streaming suite runs under --max-memory 96M.
 #
-# Needs `okkama` and `blade` (0.7.2) on PATH and the server of
+# Needs `okkama` and `blade` (0.7.5) on PATH and the server of
 # scripts/server-up.sh:
 #
 #     . scripts/test-env.sh && scripts/server-up.sh && scripts/okkama-tests.sh [suite...]
