@@ -4,7 +4,7 @@ module types;
 // as the server computes it; values compared exactly.
 
 import "pkg/clickhouse/src/clickhouse" take Value, FloatSpecial;
-import "support" take TestServer;
+import "support" take TestServer, Compared;
 import "time/date" take Date;
 import "time/clock" take Instant;
 import "time/duration" take Duration;
@@ -131,8 +131,14 @@ async test "every type round-trips through insert and select" {
     test.is(inserted.batches(), 1);
     let rows = await db.rows("SELECT * FROM okkama_types ORDER BY i8");
     test.is(rows.size(), 2);
-    test.is(rows[0].values(), edges.low());
-    test.is(rows[1].values(), edges.high());
+    test.is(
+        Compared(value: Value.array(rows[0].values())).form(),
+        Compared(value: Value.array(edges.low())).form()
+    );
+    test.is(
+        Compared(value: Value.array(rows[1].values())).form(),
+        Compared(value: Value.array(edges.high())).form()
+    );
     test.is(rows[1].columns()[25].type(), "DateTime64(9, 'America/New_York')");
     // What the server stored, in its own words.
     let shown = await db.rows(
@@ -182,12 +188,15 @@ async test "parameters bind typed values, never text into the query" {
     for cases.keys() -> kind {
         test.case(kind) {
             let rows = await db.rows("SELECT {p:" + kind + "} AS v", ["p": cases[kind]]);
-            test.is(rows[0].value("v"), cases[kind]);
+            test.is(
+                Compared(value: rows[0].value("v")).form(),
+                Compared(value: cases[kind]).form()
+            );
         };
     }
     let binary = Value.bytes([byte(0), byte(10), byte(39), byte(92), byte(255)]);
     let raw = await db.rows("SELECT {p:String} AS v, hex(v) AS h", ["p": binary]);
-    test.is(raw[0].value("v"), binary);
+    test.is(Compared(value: raw[0].value("v")).form(), Compared(value: binary).form());
     test.is(raw[0].text("h"), "000A275CFF");
 }
 
@@ -206,13 +215,16 @@ async test "values the server computes are read exactly" {
     test.is(row.instant("t").string(), "2024-01-01T18:04:05.123456789Z");
     test.is(row.int("u"), 2.pow(128) - 1);
     test.ok(row.absent("n"));
-    test.is(row.value("e"), Value.array([]));
+    test.is(Compared(value: row.value("e")).form(), Compared(value: Value.array([])).form());
     test.is(row.field("m").keys()[0].int(), 1);
     test.is(row.field("m").values()[0].text(), "one");
     test.is(row.text("en"), "b");
     test.is(row.text("lc"), "lc");
     test.is(row.field("tup").items()[1].text(), "x");
-    test.is(row.value("inf"), Value.special(FloatSpecial.infinity));
+    test.is(
+        Compared(value: row.value("inf")).form(),
+        Compared(value: Value.special(FloatSpecial.infinity)).form()
+    );
     test.is(
         row.columns().map() -> column {
             column.name();
