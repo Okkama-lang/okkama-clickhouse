@@ -15,11 +15,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  OKKAMA_VERSION: "0.7.2"
+  OKKAMA_VERSION: "0.7.5"
 
 jobs:
   okkama:
-    name: Okkama 0.7.2 (fmt, lint, check, unit tests, README, Blade check-only project)
+    name: Okkama 0.7.5 (fmt, lint, check, unit tests, README, Blade check-only project)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

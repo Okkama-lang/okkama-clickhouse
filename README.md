@@ -7,8 +7,7 @@ a Blade package (`clickhouse`) in pure Okkama over ClickHouse's
 Status: 0.1.0, work in progress on branch `work/clickhouse-package`. Not released, not tagged,
 not published to any registry.
 
-License: not chosen yet. The owner has not picked a license for this repository; until he does,
-no license is granted. Do not add one without his decision.
+License: MIT OR Apache-2.0, at your option; see [License](#license).
 
 CI: [![CI](https://github.com/Okkama-lang/okkama-clickhouse/actions/workflows/ci.yml/badge.svg?branch=work/clickhouse-package)](https://github.com/Okkama-lang/okkama-clickhouse/actions/workflows/ci.yml) — first full run on this branch: [47230263279](https://github.com/Okkama-lang/okkama-clickhouse/actions/runs/47230263279) (push) and [47230273318](https://github.com/Okkama-lang/okkama-clickhouse/actions/runs/47230273318) (pull request), both jobs green with every suite run.
 
@@ -16,7 +15,7 @@ CI: [![CI](https://github.com/Okkama-lang/okkama-clickhouse/actions/workflows/ci
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (released archives, checksum verified) | pure Okkama: `blade sync`, `blade run`; no `[native]` |
+| Okkama / Blade | 0.7.5 (released archives, checksum verified) | pure Okkama: `blade sync`, `blade run`; no `[native]` |
 | ClickHouse | 26.8.54.12 (LTS, `clickhouse/clickhouse-server:26.8.54.12`) | tested; needs the HTTP interface (8123, or 8443 with TLS) |
 
 Mid-stream exceptions are recognised through the `X-ClickHouse-Exception-Tag` header that
@@ -24,8 +23,8 @@ current servers send; an older server that does not send it is not supported (se
 
 | Platform | Unit tests, live suites, quickstart through a clean Blade project |
 |---|---|
-| macOS arm64 | verified locally |
-| Linux x86_64 | verified locally with the released Linux archive under Docker emulation; CI (GitHub Actions, `ubuntu-24.04`) |
+| macOS arm64 | verified locally (Okkama 0.7.5: unit tests, README check, clean Blade project, every live suite) |
+| Linux x86_64 | CI (GitHub Actions, `ubuntu-24.04`, Okkama 0.7.5): the same, natively |
 
 ## Install
 
@@ -374,8 +373,8 @@ Live suites in `tests/` run against a real server:
 Run everything from a clean checkout (Docker, OpenSSL and `curl` needed):
 
 ```sh
-scripts/install-okkama.sh 0.7.2 macos-aarch64 "$HOME/okkama-0.7.2"   # or linux-x86_64; checks the .sha256
-export PATH="$HOME/okkama-0.7.2/bin:$PATH"
+scripts/install-okkama.sh 0.7.5 macos-aarch64 "$HOME/okkama-0.7.5"   # or linux-x86_64; checks the .sha256
+export PATH="$HOME/okkama-0.7.5/bin:$PATH"
 okkama run -t src/clickhouse.ok             # unit tests
 scripts/server-up.sh                        # ClickHouse 26.8.54.12, HTTP and HTTPS, test certificates
 scripts/okkama-tests.sh                     # clean Blade project: quickstart + all live suites
@@ -390,7 +389,7 @@ scripts/okkama-tests.sh` only syncs, type-checks and lints the quickstart and th
 
 `.github/workflows/ci.yml` runs on pull requests and pushes with a read-only token:
 
-- **okkama**: installs Okkama 0.7.2 from the release with its checksum, then `okkama fmt
+- **okkama**: installs Okkama 0.7.5 from the release with its checksum, then `okkama fmt
   --check`, `okkama lint`, `okkama check`, the unit tests, the README check and the check-only
   Blade project.
 - **live**: the same toolchain, ClickHouse 26.8.54.12 in Docker with HTTP and HTTPS, then
@@ -398,5 +397,18 @@ scripts/okkama-tests.sh` only syncs, type-checks and lints the quickstart and th
   `pkg/clickhouse`, `blade sync` / `build` / `run` of the quickstart with its output compared, and
   every live suite.
 
-There is no native job: the package has no native code, so the unpublished Rust SDK (Okkama
-#1238) does not block anything here.
+There is no native job: the package has no native code and needs no Rust SDK.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this package by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
