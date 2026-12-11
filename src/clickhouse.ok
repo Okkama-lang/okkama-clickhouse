@@ -796,21 +796,26 @@ hidden object RowBinaryReading {
     test "integers, signed and wide" {
         let data is @byte = [byte(255), byte(255), byte(0), byte(128)];
         let at = Cell(0);
-        test.is(RowBinaryReading(data: data).value(Shape.integer(2, true), at), Value.integer(-1));
         test.is(
-            RowBinaryReading(data: data).value(Shape.integer(2, true), at),
-            Value.integer(-32768)
+            Compared(value: RowBinaryReading(data: data).value(Shape.integer(2, true), at)).form(),
+            Compared(value: Value.integer(-1)).form()
+        );
+        test.is(
+            Compared(value: RowBinaryReading(data: data).value(Shape.integer(2, true), at)).form(),
+            Compared(value: Value.integer(-32768)).form()
         );
         let max is @byte = (0..32).map() -> _ {
             byte(255);
         };
         test.is(
-            RowBinaryReading(data: max).value(Shape.integer(32, false), Cell(0)),
-            Value.integer(2.pow(256) - 1)
+            Compared(value: RowBinaryReading(data: max).value(Shape.integer(32, false), Cell(0)))
+                .form(),
+            Compared(value: Value.integer(2.pow(256) - 1)).form()
         );
         test.is(
-            RowBinaryReading(data: max).value(Shape.integer(32, true), Cell(0)),
-            Value.integer(-1)
+            Compared(value: RowBinaryReading(data: max).value(Shape.integer(32, true), Cell(0)))
+                .form(),
+            Compared(value: Value.integer(-1)).form()
         );
     }
 
@@ -829,12 +834,18 @@ hidden object RowBinaryReading {
         let data is @byte = [byte(0x0e), byte(0x30), byte(0), byte(0), byte(1)];
         let at = Cell(0);
         let reading = RowBinaryReading(data: data);
-        test.is(reading.value(Shape.decimal(4, 9, 4), at), Value.decimal(12302 / 10000));
-        test.is(reading.value(Shape.nullable(Shape.text), at), Value.nothing);
+        test.is(
+            Compared(value: reading.value(Shape.decimal(4, 9, 4), at)).form(),
+            Compared(value: Value.decimal(12302 / 10000)).form()
+        );
+        test.is(
+            Compared(value: reading.value(Shape.nullable(Shape.text), at)).form(),
+            Compared(value: Value.nothing).form()
+        );
         let nan is @byte = [byte(0), byte(0), byte(0xc0), byte(0x7f)];
         test.is(
-            RowBinaryReading(data: nan).value(Shape.floating(4), Cell(0)),
-            Value.special(FloatSpecial.nan)
+            Compared(value: RowBinaryReading(data: nan).value(Shape.floating(4), Cell(0))).form(),
+            Compared(value: Value.special(FloatSpecial.nan)).form()
         );
         let minus is @byte = [
             byte(0),
@@ -847,13 +858,13 @@ hidden object RowBinaryReading {
             byte(0xff)
         ];
         test.is(
-            RowBinaryReading(data: minus).value(Shape.floating(8), Cell(0)),
-            Value.special(FloatSpecial.negative_infinity)
+            Compared(value: RowBinaryReading(data: minus).value(Shape.floating(8), Cell(0))).form(),
+            Compared(value: Value.special(FloatSpecial.negative_infinity)).form()
         );
         let half is @byte = [byte(0), byte(0), byte(0), byte(0x3f)];
         test.is(
-            RowBinaryReading(data: half).value(Shape.floating(4), Cell(0)),
-            Value.floating(0.5)
+            Compared(value: RowBinaryReading(data: half).value(Shape.floating(4), Cell(0))).form(),
+            Compared(value: Value.floating(0.5)).form()
         );
     }
 }
@@ -1210,77 +1221,127 @@ hidden object RowBinaryWriting {
             Value.integer(-128),
             Value.integer(127)
         ] -> value {
-            test.is(RoundTrip(shape: Shape.integer(1, true)).value(value), value);
+            test.is(
+                Compared(value: RoundTrip(shape: Shape.integer(1, true)).value(value)).form(),
+                Compared(value: value).form()
+            );
         }
         test.is(
-            RoundTrip(shape: Shape.integer(8, false)).value(Value.integer(2.pow(64) - 1)),
-            Value.integer(2.pow(64) - 1)
+            Compared(
+                value: RoundTrip(shape: Shape.integer(8, false)).value(Value.integer(2.pow(64) - 1))
+            ).form(),
+            Compared(value: Value.integer(2.pow(64) - 1)).form()
         );
         test.is(
-            RoundTrip(shape: Shape.integer(32, true)).value(Value.integer(0 - 2.pow(255))),
-            Value.integer(0 - 2.pow(255))
+            Compared(
+                value: RoundTrip(shape: Shape.integer(32, true)).value(
+                    Value.integer(0 - 2.pow(255))
+                )
+            ).form(),
+            Compared(value: Value.integer(0 - 2.pow(255))).form()
         );
         test.is(
-            RoundTrip(shape: Shape.integer(16, false)).value(Value.integer(2.pow(128) - 1)),
-            Value.integer(2.pow(128) - 1)
+            Compared(
+                value: RoundTrip(shape: Shape.integer(16, false)).value(
+                    Value.integer(2.pow(128) - 1)
+                )
+            ).form(),
+            Compared(value: Value.integer(2.pow(128) - 1)).form()
         );
         let huge = Value.decimal((0 - 10.pow(65)).rat() + 1 / 10.pow(10));
-        test.is(RoundTrip(shape: Shape.decimal(32, 76, 10)).value(huge), huge);
-        test.is(RoundTrip(shape: Shape.nullable(Shape.text)).value(Value.nothing), Value.nothing);
+        test.is(
+            Compared(value: RoundTrip(shape: Shape.decimal(32, 76, 10)).value(huge)).form(),
+            Compared(value: huge).form()
+        );
+        test.is(
+            Compared(value: RoundTrip(shape: Shape.nullable(Shape.text)).value(Value.nothing))
+                .form(),
+            Compared(value: Value.nothing).form()
+        );
         let items = Value.array([Value.integer(1), Value.nothing]);
         test.is(
-            RoundTrip(shape: Shape.array(Shape.nullable(Shape.integer(4, true)))).value(items),
-            items
+            Compared(
+                value: RoundTrip(shape: Shape.array(Shape.nullable(Shape.integer(4, true)))).value(
+                    items
+                )
+            ).form(),
+            Compared(value: items).form()
         );
         for [FloatSpecial.nan, FloatSpecial.infinity, FloatSpecial.negative_infinity] -> kind {
             for [2, 4, 8] -> size {
                 test.is(
-                    RoundTrip(shape: Shape.floating(size)).value(Value.special(kind)),
-                    Value.special(kind)
+                    Compared(
+                        value: RoundTrip(shape: Shape.floating(size)).value(Value.special(kind))
+                    ).form(),
+                    Compared(value: Value.special(kind)).form()
                 );
             }
         }
         test.is(
-            RoundTrip(shape: Shape.floating(2)).value(Value.floating(1.5)),
-            Value.floating(1.5)
+            Compared(value: RoundTrip(shape: Shape.floating(2)).value(Value.floating(1.5))).form(),
+            Compared(value: Value.floating(1.5)).form()
         );
         test.is(
-            RoundTrip(shape: Shape.floating(8)).value(Value.floating(0.1)),
-            Value.floating(0.1)
+            Compared(value: RoundTrip(shape: Shape.floating(8)).value(Value.floating(0.1))).form(),
+            Compared(value: Value.floating(0.1)).form()
         );
         let binary = Value.bytes([byte(0), byte(255)]);
-        test.is(RoundTrip(shape: Shape.text).value(binary), binary);
         test.is(
-            RoundTrip(shape: Shape.fixed(4)).value(Value.text("ab")),
-            Value.text("ab\u{0}\u{0}")
+            Compared(value: RoundTrip(shape: Shape.text).value(binary)).form(),
+            Compared(value: binary).form()
+        );
+        test.is(
+            Compared(value: RoundTrip(shape: Shape.fixed(4)).value(Value.text("ab"))).form(),
+            Compared(value: Value.text("ab\u{0}\u{0}")).form()
         );
         let id = Value.uuid(UuidText("6ba7b810-9dad-11d1-80b4-00c04fd430c8"));
-        test.is(RoundTrip(shape: Shape.uuid).value(id), id);
-        test.is(RoundTrip(shape: Shape.ipv4).value(Value.text("10.1.2.3")), Value.text("10.1.2.3"));
         test.is(
-            RoundTrip(shape: Shape.ipv6).value(Value.text("2001:db8::1")),
-            Value.text("2001:db8::1")
+            Compared(value: RoundTrip(shape: Shape.uuid).value(id)).form(),
+            Compared(value: id).form()
+        );
+        test.is(
+            Compared(value: RoundTrip(shape: Shape.ipv4).value(Value.text("10.1.2.3"))).form(),
+            Compared(value: Value.text("10.1.2.3")).form()
+        );
+        test.is(
+            Compared(value: RoundTrip(shape: Shape.ipv6).value(Value.text("2001:db8::1"))).form(),
+            Compared(value: Value.text("2001:db8::1")).form()
         );
         let day = Value.date(Date(year: 2149, month: 6, day: 6));
-        test.is(RoundTrip(shape: Shape.date).value(day), day);
+        test.is(
+            Compared(value: RoundTrip(shape: Shape.date).value(day)).form(),
+            Compared(value: day).form()
+        );
         let early = Value.date(Date(year: 1900, month: 1, day: 1));
-        test.is(RoundTrip(shape: Shape.date32).value(early), early);
+        test.is(
+            Compared(value: RoundTrip(shape: Shape.date32).value(early)).form(),
+            Compared(value: early).form()
+        );
         let moment = Value.instant(
             Instant(Duration(seconds: 1704164645.rat() + 123456789 / 1000000000))
         );
-        test.is(RoundTrip(shape: Shape.date_time64(9)).value(moment), moment);
+        test.is(
+            Compared(value: RoundTrip(shape: Shape.date_time64(9)).value(moment)).form(),
+            Compared(value: moment).form()
+        );
         let shapes = Shape.enumeration(1, ["a", "b"], [1, -2]);
-        test.is(RoundTrip(shape: shapes).value(Value.text("b")), Value.text("b"));
-        test.is(RoundTrip(shape: shapes).value(Value.integer(1)), Value.text("a"));
+        test.is(
+            Compared(value: RoundTrip(shape: shapes).value(Value.text("b"))).form(),
+            Compared(value: Value.text("b")).form()
+        );
+        test.is(
+            Compared(value: RoundTrip(shape: shapes).value(Value.integer(1))).form(),
+            Compared(value: Value.text("a")).form()
+        );
         let entries = Value.map(
             [Value.text("k")],
             [Value.tuple([Value.integer(1), Value.boolean(true)])]
         );
         test.is(
-            RoundTrip(
+            Compared(value: RoundTrip(
                 shape: Shape.map(Shape.text, Shape.tuple([Shape.integer(2, false), Shape.boolean]))
-            ).value(entries),
-            entries
+            ).value(entries)).form(),
+            Compared(value: entries).form()
         );
     }
 
@@ -1339,6 +1400,57 @@ hidden object RoundTrip {
         let back = RowBinaryReading(data: data).value(shape, at);
         confirm at.value() == data.size();
         back;
+    }
+}
+
+// A value as tests compare it. Value.uuid holds a Uuid, a role, and roles do
+// not compare (Okkama-lang/okkama#1351), so a UUID is its canonical text here.
+hidden enum ValueForm = (
+    nothing,
+    integer(value is int),
+    decimal(value is rat),
+    floating(value is float),
+    special(value is FloatSpecial),
+    boolean(value is bool),
+    text(value is string),
+    bytes(value is @byte),
+    date(value is Date),
+    instant(value is Instant),
+    uuid(text is string),
+    array(items is @ValueForm),
+    tuple(items is @ValueForm),
+    map(keys is @ValueForm, values is @ValueForm)
+);
+
+// The comparable form of a value, for tests.
+hidden object Compared {
+    has value is Value;
+
+    Compared(:value);
+
+    form() is ValueForm {
+        match value {
+            case Value.nothing: ValueForm.nothing;
+            case Value.integer(v): ValueForm.integer(v);
+            case Value.decimal(v): ValueForm.decimal(v);
+            case Value.floating(v): ValueForm.floating(v);
+            case Value.special(v): ValueForm.special(v);
+            case Value.boolean(v): ValueForm.boolean(v);
+            case Value.text(v): ValueForm.text(v);
+            case Value.bytes(v): ValueForm.bytes(v);
+            case Value.date(v): ValueForm.date(v);
+            case Value.instant(v): ValueForm.instant(v);
+            case Value.uuid(v): ValueForm.uuid(v.string());
+            case Value.array(items): ValueForm.array(self.forms(items));
+            case Value.tuple(items): ValueForm.tuple(self.forms(items));
+            case Value.map(keys, values): ValueForm.map(self.forms(keys), self.forms(values));
+        };
+    }
+
+    hidden forms(values is @Value) is @ValueForm {
+        values.map() -> item {
+            Compared(value: item).form();
+        };
     }
 }
 
