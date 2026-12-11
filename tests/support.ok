@@ -3,7 +3,9 @@ module support;
 // What the live suites share: clients of the test server that
 // scripts/server-up.sh starts, configured by scripts/test-env.sh.
 
-import "pkg/clickhouse/src/clickhouse" take ClickHouse;
+import "pkg/clickhouse/src/clickhouse" take ClickHouse, Value, FloatSpecial;
+import "time/date" take Date;
+import "time/clock" take Instant;
 import "os/environment" take Environment;
 import "fs/file" take File;
 import "fs/path" take Path;
@@ -82,5 +84,73 @@ object TestServer {
     // The test password, to check that no message carries it.
     password() is string {
         environment.text("OKKAMA_CLICKHOUSE_PASSWORD");
+    }
+}
+
+// A value as the suites compare it. Value.uuid holds a Uuid, a role, and
+// roles do not compare (Okkama-lang/okkama#1351), so a UUID is its canonical
+// text here.
+enum ValueForm = (
+    // NULL.
+    nothing,
+    // An integer.
+    integer(value is int),
+    // A decimal.
+    decimal(value is rat),
+    // A finite float.
+    floating(value is float),
+    // NaN or an infinity.
+    special(value is FloatSpecial),
+    // A boolean.
+    boolean(value is bool),
+    // UTF-8 text.
+    text(value is string),
+    // Bytes that are not UTF-8.
+    bytes(value is @byte),
+    // A date.
+    date(value is Date),
+    // An instant.
+    instant(value is Instant),
+    // A UUID as its canonical text.
+    uuid(text is string),
+    // An array.
+    array(items is @ValueForm),
+    // A tuple.
+    tuple(items is @ValueForm),
+    // A map: keys and values in the server's order.
+    map(keys is @ValueForm, values is @ValueForm)
+);
+
+// The comparable form of a value.
+object Compared {
+    has value is Value;
+
+    // Keeps value.
+    Compared(:value);
+
+    // The value's form; equal forms are equal values.
+    form() is ValueForm {
+        match value {
+            case Value.nothing: ValueForm.nothing;
+            case Value.integer(v): ValueForm.integer(v);
+            case Value.decimal(v): ValueForm.decimal(v);
+            case Value.floating(v): ValueForm.floating(v);
+            case Value.special(v): ValueForm.special(v);
+            case Value.boolean(v): ValueForm.boolean(v);
+            case Value.text(v): ValueForm.text(v);
+            case Value.bytes(v): ValueForm.bytes(v);
+            case Value.date(v): ValueForm.date(v);
+            case Value.instant(v): ValueForm.instant(v);
+            case Value.uuid(v): ValueForm.uuid(v.string());
+            case Value.array(items): ValueForm.array(self.forms(items));
+            case Value.tuple(items): ValueForm.tuple(self.forms(items));
+            case Value.map(keys, values): ValueForm.map(self.forms(keys), self.forms(values));
+        };
+    }
+
+    hidden forms(values is @Value) is @ValueForm {
+        values.map() -> item {
+            Compared(value: item).form();
+        };
     }
 }
