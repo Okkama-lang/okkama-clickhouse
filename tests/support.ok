@@ -1,0 +1,86 @@
+module support;
+
+// What the live suites share: clients of the test server that
+// scripts/server-up.sh starts, configured by scripts/test-env.sh.
+
+import "pkg/clickhouse/src/clickhouse" take ClickHouse;
+import "os/environment" take Environment;
+import "fs/file" take File;
+import "fs/path" take Path;
+import "time/duration" take Duration;
+
+// The test server, as the environment describes it.
+object TestServer {
+    has environment is Environment = Environment();
+
+    // Reads OKKAMA_CLICKHOUSE_* from the environment.
+    TestServer();
+
+    // A client over plain HTTP with the test user.
+    client() is ClickHouse {
+        ClickHouse(
+            url: environment.text("OKKAMA_CLICKHOUSE_URL"),
+            user: environment.text("OKKAMA_CLICKHOUSE_USER"),
+            password: environment.text("OKKAMA_CLICKHOUSE_PASSWORD")
+        );
+    }
+
+    // A client whose statements may take timeout.
+    client(timeout is Duration) is ClickHouse {
+        ClickHouse(
+            url: environment.text("OKKAMA_CLICKHOUSE_URL"),
+            user: environment.text("OKKAMA_CLICKHOUSE_USER"),
+            password: environment.text("OKKAMA_CLICKHOUSE_PASSWORD"),
+            timeout: timeout
+        );
+    }
+
+    // A client that asks for compressed answers.
+    client(compression is bool) is ClickHouse {
+        ClickHouse(
+            url: environment.text("OKKAMA_CLICKHOUSE_URL"),
+            user: environment.text("OKKAMA_CLICKHOUSE_USER"),
+            password: environment.text("OKKAMA_CLICKHOUSE_PASSWORD"),
+            compression: compression
+        );
+    }
+
+    // A client with another password.
+    client(password is string) is ClickHouse {
+        ClickHouse(
+            url: environment.text("OKKAMA_CLICKHOUSE_URL"),
+            user: environment.text("OKKAMA_CLICKHOUSE_USER"),
+            password: password
+        );
+    }
+
+    // A client over HTTPS at url, trusting the CA in the PEM file at ca.
+    tls_client(url is string, ca is string) is ClickHouse {
+        ClickHouse(
+            url: url,
+            user: environment.text("OKKAMA_CLICKHOUSE_USER"),
+            password: environment.text("OKKAMA_CLICKHOUSE_PASSWORD"),
+            ca: File(path: Path(ca)).text().content()
+        );
+    }
+
+    // The HTTPS URL of the server (host name localhost).
+    tls_url() is string {
+        environment.text("OKKAMA_CLICKHOUSE_TLS_URL");
+    }
+
+    // The test CA's PEM file.
+    ca() is string {
+        environment.text("OKKAMA_CLICKHOUSE_CA");
+    }
+
+    // A CA that did not sign the server's certificate.
+    other_ca() is string {
+        environment.text("OKKAMA_CLICKHOUSE_OTHER_CA");
+    }
+
+    // The test password, to check that no message carries it.
+    password() is string {
+        environment.text("OKKAMA_CLICKHOUSE_PASSWORD");
+    }
+}

@@ -1,0 +1,166 @@
+module streaming;
+
+// Live: results and inserts larger than the memory the run may hold.
+// scripts/okkama-tests.sh runs this suite under --max-memory 64M; holding
+// even 200 000 of these rows at once exceeds that.
+
+import "pkg/clickhouse/src/clickhouse" take ClickHouse, Value, RowSource, ClickHouseError;
+import "support" take TestServer;
+import "async/atomic" take Atomic;
+
+// count rows of three columns, made as they are pulled.
+object Generated does RowSource {
+    has count is int;
+    has position is Atomic<int> = Atomic(0);
+
+    // Rows 0 to count - 1.
+    Generated(:count);
+
+    // The next row: n, its text, and [n, n].
+    async next() is Maybe<@Value> {
+        let n = position.value();
+        if n >= count {
+            return Maybe<@Value>.none;
+        }
+        position.replace(n + 1);
+        Maybe.some(
+            [
+                Value.integer(n),
+                Value.text(n.string()),
+                Value.array([Value.integer(n), Value.integer(n)])
+            ]
+        );
+    }
+}
+
+async test "two million rows stream through in bounded memory" {
+    let db = TestServer().client();
+    let stream = await db.stream(
+        "SELECT number AS n, toString(number) AS s, [number, number] AS a FROM numbers({count:UInt64})",
+        ["count": Value.integer(2000000)]
+    );
+    test.is(
+        stream.columns().map() -> column {
+            column.string();
+        },
+        ["n UInt64", "s String", "a Array(UInt64)"]
+    );
+    let count = Atomic(0);
+    let sum = Atomic(0);
+    let consistent = Atomic(true);
+    for await stream -> row {
+        count.replace(count.value() + 1);
+        sum.replace(sum.value() + row.int("n"));
+        if row.text("s") != row.int("n").string() {
+            consistent.replace(false);
+        }
+    }
+    test.is(count.value(), 2000000);
+    test.is(sum.value(), 1000000 * 1999999);
+    test.ok(consistent.value());
+}
+
+async test "a generated stream is inserted in batches in bounded memory" {
+    let db = TestServer().client();
+    await db.execute("DROP TABLE IF EXISTS okkama_stream");
+    await db.execute(
+        "CREATE TABLE okkama_stream (n UInt64, s String, a Array(UInt64)) ENGINE = MergeTree ORDER BY n"
+    );
+    let inserted = await db.insert(
+        table: "okkama_stream",
+        rows: Generated(count: 500000),
+        batch_rows: 100000
+    );
+    test.is(inserted.rows(), 500000);
+    test.is(inserted.batches(), 5);
+    let check = await db.rows(
+        "SELECT count() AS c, sum(n) AS total, countIf(s != toString(n)) AS bad FROM okkama_stream"
+    );
+    test.is(check[0].int("c"), 500000);
+    test.is(check[0].int("total"), 250000 * 499999);
+    test.is(check[0].int("bad"), 0);
+    // Each batch ran as its own query, insert_id-1 ... insert_id-5.
+    await db.execute("SYSTEM FLUSH LOGS");
+    let logged = await db.rows(
+        "SELECT count() AS c, sum(written_rows) AS w FROM system.query_log " +
+            "WHERE type = 'QueryFinish' AND startsWith(query_id, {id:String})",
+        ["id": Value.text(inserted.insert_id() + "-")]
+    );
+    test.is(logged[0].int("c"), 5);
+    test.is(logged[0].int("w"), 500000);
+    await db.execute("DROP TABLE okkama_stream");
+}
+
+async test "batch_bytes bounds a batch too" {
+    let db = TestServer().client();
+    await db.execute("DROP TABLE IF EXISTS okkama_bytes");
+    await db.execute(
+        "CREATE TABLE okkama_bytes (n UInt64, s String, a Array(UInt64)) ENGINE = Memory"
+    );
+    let inserted = await db.insert(
+        table: "okkama_bytes",
+        rows: Generated(count: 1000),
+        batch_rows: 1000000,
+        batch_bytes: 4096
+    );
+    test.is(inserted.rows(), 1000);
+    test.ok(inserted.batches() >= 8);
+    await db.execute("DROP TABLE okkama_bytes");
+}
+
+async test "rows refuses a result larger than max_bytes" {
+    let db = TestServer().client();
+    let refused = try {
+        await db.rows(sql: "SELECT number FROM numbers(100000)", max_bytes: 10000);
+        Maybe<ClickHouseError>.none;
+    }
+    catch failure is ClickHouseError {
+        Maybe.some(failure);
+    };
+    test.is(refused, Maybe.some(ClickHouseError.too_large(10000)));
+}
+
+async test "compressed answers stream to the same rows" {
+    let server = TestServer();
+    let plain = server.client();
+    let packed = server.client(compression: true);
+    let query = "SELECT toString(number) AS s FROM numbers(300000)";
+    let lengths = Atomic(0);
+    let stream = await packed.stream(query);
+    for await stream -> row {
+        lengths.replace(lengths.value() + row.text("s").length());
+    }
+    let expected = await plain.rows(
+        "SELECT sum(length(toString(number))) AS l FROM numbers(300000)"
+    );
+    test.is(lengths.value(), expected[0].int("l"));
+}
+
+// Sums computed by the server on a shared client.
+object Summer {
+    has db is ClickHouse;
+
+    // On db.
+    Summer(:db);
+
+    // The sum of 0 to n - 1.
+    async sum(n is int) is int {
+        let rows = await db.rows(
+            "SELECT sum(number) AS s FROM numbers({n:UInt64})",
+            ["n": Value.integer(n)]
+        );
+        rows[0].int("s");
+    }
+}
+
+async test "tasks share one client" {
+    let db = TestServer().client();
+    let a = spawn Summer(db: db).sum(1000);
+    let b = spawn Summer(db: db).sum(2000);
+    let c = spawn Summer(db: db).sum(3000);
+    test.is([await a, await b, await c], [499500, 1999000, 4498500]);
+}
+
+main() is int {
+    0;
+}

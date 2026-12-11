@@ -1,0 +1,44 @@
+module tls;
+
+// Live: HTTPS with the test CA; a server the CA did not sign, or a name the
+// certificate does not cover, is refused before anything is sent.
+
+import "pkg/clickhouse/src/clickhouse" take ClickHouse, ClickHouseError, Value;
+import "support" take TestServer;
+
+async test "HTTPS with the CA that signed the server" {
+    let server = TestServer();
+    let db = server.tls_client(server.tls_url(), server.ca());
+    test.ok(await db.ping());
+    let rows = await db.rows("SELECT {x:UInt64} * 2 AS y", ["x": Value.integer(21)]);
+    test.is(rows[0].int("y"), 42);
+}
+
+async test "another CA or another name is refused before sending" {
+    let server = TestServer();
+    let urls = [server.tls_url(), server.tls_url().replace("localhost", "127.0.0.1")];
+    let cas = [server.other_ca(), server.ca()];
+    for 0..2 -> k {
+        test.case(urls[k]) {
+            let db = server.tls_client(urls[k], cas[k]);
+            let kind = try {
+                await db.rows("SELECT 1");
+                "sent";
+            }
+            catch ClickHouseError.connect_failed(_) {
+                "connect_failed";
+            };
+            test.is(kind, "connect_failed");
+        };
+    }
+}
+
+async test "a CA that is not PEM is refused at once" {
+    test.throws(ClickHouseError) {
+        ClickHouse(url: "https://localhost:8443", ca: "not a certificate");
+    };
+}
+
+main() is int {
+    0;
+}

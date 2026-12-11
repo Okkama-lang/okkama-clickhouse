@@ -1,0 +1,226 @@
+module types;
+
+// Live: every supported type through insert and select, as parameters, and
+// as the server computes it; values compared exactly.
+
+import "pkg/clickhouse/src/clickhouse" take Value, FloatSpecial;
+import "support" take TestServer;
+import "time/date" take Date;
+import "time/clock" take Instant;
+import "time/duration" take Duration;
+import "uuid/value" take UuidText;
+
+// The columns of the test table, one or more of each supported type.
+const COLUMNS = "i8 Int8, i16 Int16, i32 Int32, i64 Int64, i128 Int128, i256 Int256, " +
+    "u8 UInt8, u16 UInt16, u32 UInt32, u64 UInt64, u128 UInt128, u256 UInt256, " +
+    "f32 Float32, f64 Float64, bf BFloat16, " +
+    "d9 Decimal(9, 2), d18 Decimal(18, 4), d38 Decimal(38, 10), d76 Decimal(76, 20), " +
+    "b Bool, s String, fs FixedString(4), " +
+    "d Date, d32 Date32, dt DateTime('Asia/Tokyo'), dt64 DateTime64(9, 'America/New_York'), dt3 DateTime64(3), " +
+    "id UUID, ip4 IPv4, ip6 IPv6, e8 Enum8('a' = 1, 'b' = -2), e16 Enum16('x' = 1000, 'y' = -1000), " +
+    "n Nullable(Int32), lc LowCardinality(String), lcn LowCardinality(Nullable(String)), " +
+    "arr Array(Nullable(String)), deep Array(Array(UInt8)), tup Tuple(a UInt8, b String), " +
+    "m Map(String, Array(Decimal(10, 2)))";
+
+// Values of one row of the table above, at the edges of each type.
+object Edges {
+    // The edge values.
+    Edges();
+
+    // The smallest values, or the first of each range.
+    low() is @Value {
+        [
+            Value.integer(-128),
+            Value.integer(-32768),
+            Value.integer(0 - 2.pow(31)),
+            Value.integer(0 - 2.pow(63)),
+            Value.integer(0 - 2.pow(127)),
+            Value.integer(0 - 2.pow(255)),
+            Value.integer(0),
+            Value.integer(0),
+            Value.integer(0),
+            Value.integer(0),
+            Value.integer(0),
+            Value.integer(0),
+            Value.special(FloatSpecial.nan),
+            Value.special(FloatSpecial.negative_infinity),
+            Value.floating(-2.5),
+            Value.decimal(-999999999 / 100),
+            Value.decimal(-1 / 10000),
+            Value.decimal((0 - 10.pow(28) + 1).rat() + 1 / 10.pow(10)),
+            Value.decimal((0 - 10.pow(76) + 1) / 10.pow(20)),
+            Value.boolean(false),
+            Value.bytes([byte(0), byte(255), byte(254)]),
+            Value.text("ab\u{0}\u{0}"),
+            Value.date(Date(year: 1970, month: 1, day: 1)),
+            Value.date(Date(year: 1900, month: 1, day: 1)),
+            Value.instant(Instant(Duration(seconds: 0.rat()))),
+            Value.instant(Instant(Duration(seconds: -2208988800.rat()))),
+            Value.instant(Instant(Duration(seconds: 1 / 1000))),
+            Value.uuid(UuidText("00000000-0000-0000-0000-000000000000")),
+            Value.text("0.0.0.0"),
+            Value.text("::"),
+            Value.text("b"),
+            Value.text("y"),
+            Value.nothing,
+            Value.text(""),
+            Value.nothing,
+            Value.array([]),
+            Value.array([Value.array([]), Value.array([Value.integer(255)])]),
+            Value.tuple([Value.integer(0), Value.text("")]),
+            Value.map([], [])
+        ];
+    }
+
+    // The largest values, or the last of each range.
+    high() is @Value {
+        [
+            Value.integer(127),
+            Value.integer(32767),
+            Value.integer(2.pow(31) - 1),
+            Value.integer(2.pow(63) - 1),
+            Value.integer(2.pow(127) - 1),
+            Value.integer(2.pow(255) - 1),
+            Value.integer(255),
+            Value.integer(65535),
+            Value.integer(2.pow(32) - 1),
+            Value.integer(2.pow(64) - 1),
+            Value.integer(2.pow(128) - 1),
+            Value.integer(2.pow(256) - 1),
+            Value.special(FloatSpecial.infinity),
+            Value.floating(0.1),
+            Value.floating(1.5),
+            Value.decimal(999999999 / 100),
+            Value.decimal(12345678901234 / 10000),
+            Value.decimal((10.pow(38) - 1) / 10.pow(10)),
+            Value.decimal((10.pow(76) - 1) / 10.pow(20)),
+            Value.boolean(true),
+            Value.text("caf\u{e9} \u{1f600} tab\there 'q' \\"),
+            Value.text("abcd"),
+            Value.date(Date(year: 2149, month: 6, day: 6)),
+            Value.date(Date(year: 2299, month: 12, day: 31)),
+            Value.instant(Instant(Duration(seconds: (2.pow(32) - 1).rat()))),
+            Value.instant(Instant(Duration(seconds: (2.pow(63) - 1) / 1000000000))),
+            Value.instant(Instant(Duration(seconds: 1704164645.rat() + 123 / 1000))),
+            Value.uuid(UuidText("6ba7b810-9dad-11d1-80b4-00c04fd430c8")),
+            Value.text("255.255.255.255"),
+            Value.text("2001:db8::ff00:42:8329"),
+            Value.text("a"),
+            Value.text("x"),
+            Value.integer(2.pow(31) - 1),
+            Value.text("low cardinality"),
+            Value.text("maybe"),
+            Value.array([Value.text("x"), Value.nothing, Value.text("")]),
+            Value.array([Value.array([Value.integer(1), Value.integer(2)])]),
+            Value.tuple([Value.integer(255), Value.text("tuple")]),
+            Value.map([Value.text("k1"), Value.text("k2")], [
+                Value.array([Value.decimal(-1 / 100), Value.decimal(9999999999 / 100)]),
+                Value.array([])
+            ])
+        ];
+    }
+}
+
+async test "every type round-trips through insert and select" {
+    let db = TestServer().client();
+    await db.execute("DROP TABLE IF EXISTS okkama_types");
+    await db.execute("CREATE TABLE okkama_types (" + COLUMNS + ") ENGINE = MergeTree ORDER BY i8");
+    let edges = Edges();
+    let inserted = await db.insert(table: "okkama_types", rows: [edges.low(), edges.high()]);
+    test.is(inserted.rows(), 2);
+    test.is(inserted.batches(), 1);
+    let rows = await db.rows("SELECT * FROM okkama_types ORDER BY i8");
+    test.is(rows.size(), 2);
+    test.is(rows[0].values(), edges.low());
+    test.is(rows[1].values(), edges.high());
+    test.is(rows[1].columns()[25].type(), "DateTime64(9, 'America/New_York')");
+    // What the server stored, in its own words.
+    let shown = await db.rows(
+        "SELECT toString(i256) AS i, toString(u256) AS u, toString(d76) AS d, toString(dt64) AS t, " +
+            "toString(dt) AS dt, hex(s) AS h, toString(f32) AS f, toString(f64) AS g FROM okkama_types ORDER BY i8"
+    );
+    test.is(shown[0].text("i"), (0 - 2.pow(255)).string());
+    test.is(shown[1].text("u"), (2.pow(256) - 1).string());
+    test.is(
+        shown[1].text("d"),
+        "99999999999999999999999999999999999999999999999999999999.99999999999999999999"
+    );
+    test.is(shown[1].text("t"), "2262-04-11 19:47:16.854775807");
+    test.is(shown[1].text("dt"), "2106-02-07 15:28:15");
+    test.is(shown[0].text("h"), "00FFFE");
+    test.is(shown[0].text("f"), "nan");
+    test.is(shown[0].text("g"), "-inf");
+    test.is(shown[1].text("g"), "0.1");
+    await db.execute("DROP TABLE okkama_types");
+}
+
+async test "parameters bind typed values, never text into the query" {
+    let db = TestServer().client();
+    let cases is %string:Value = [
+        "Int256": Value.integer(0 - 2.pow(255)),
+        "UInt64": Value.integer(2.pow(64) - 1),
+        "Decimal(38, 10)": Value.decimal(-12345678901234567 / 10.pow(10)),
+        "Float64": Value.floating(1.0e300),
+        "String": Value.text("x'); DROP TABLE t; -- \\ \t\n caf\u{e9}"),
+        "Nullable(String)": Value.nothing,
+        "Date32": Value.date(Date(year: 1900, month: 1, day: 1)),
+        "DateTime64(9, 'Asia/Tokyo')": Value.instant(
+            Instant(Duration(seconds: 1704164645.rat() + 123456789 / 1000000000))
+        ),
+        "UUID": Value.uuid(UuidText("6ba7b810-9dad-11d1-80b4-00c04fd430c8")),
+        "Array(Nullable(String))": Value.array([Value.text("it's"), Value.nothing]),
+        "Map(String, Array(Int64))": Value.map(
+            [Value.text("k")],
+            [Value.array([Value.integer(-1)])]
+        ),
+        "Tuple(UInt8, Date)": Value.tuple(
+            [Value.integer(1), Value.date(Date(year: 2024, month: 2, day: 29))]
+        ),
+        "Bool": Value.boolean(true),
+        "IPv6": Value.text("2001:db8::1")
+    ];
+    for cases.keys() -> kind {
+        test.case(kind) {
+            let rows = await db.rows("SELECT {p:" + kind + "} AS v", ["p": cases[kind]]);
+            test.is(rows[0].value("v"), cases[kind]);
+        };
+    }
+    let binary = Value.bytes([byte(0), byte(10), byte(39), byte(92), byte(255)]);
+    let raw = await db.rows("SELECT {p:String} AS v, hex(v) AS h", ["p": binary]);
+    test.is(raw[0].value("v"), binary);
+    test.is(raw[0].text("h"), "000A275CFF");
+}
+
+async test "values the server computes are read exactly" {
+    let db = TestServer().client();
+    let rows = await db.rows(
+        "SELECT toDecimal256('-1.00000000000000000001', 20) AS d, " +
+            "toDateTime64('2024-01-02 03:04:05.123456789', 9, 'Asia/Tokyo') AS t, " +
+            "toUInt128('340282366920938463463374607431768211455') AS u, " +
+            "NULL AS n, [] AS e, map(1, 'one') AS m, CAST('b' AS Enum8('a' = 1, 'b' = 2)) AS en, " +
+            "toLowCardinality(toNullable('lc')) AS lc, (1, 'x') AS tup, 1 / 0 AS inf"
+    );
+    let row = rows[0];
+    test.is(row.rat("d"), -1.rat() - 1 / 10.pow(20));
+    // 03:04:05 in Tokyo is 18:04:05 UTC the day before.
+    test.is(row.instant("t").string(), "2024-01-01T18:04:05.123456789Z");
+    test.is(row.int("u"), 2.pow(128) - 1);
+    test.ok(row.absent("n"));
+    test.is(row.value("e"), Value.array([]));
+    test.is(row.field("m").keys()[0].int(), 1);
+    test.is(row.field("m").values()[0].text(), "one");
+    test.is(row.text("en"), "b");
+    test.is(row.text("lc"), "lc");
+    test.is(row.field("tup").items()[1].text(), "x");
+    test.is(row.value("inf"), Value.special(FloatSpecial.infinity));
+    test.is(
+        row.columns().map() -> column {
+            column.name();
+        },
+        ["d", "t", "u", "n", "e", "m", "en", "lc", "tup", "inf"]
+    );
+}
+
+main() is int {
+    0;
+}
