@@ -50,7 +50,7 @@ Blade project; its output is compared with `examples/quickstart.out` (shown belo
 `OKKAMA_CLICKHOUSE_URL`, `OKKAMA_CLICKHOUSE_USER` and `OKKAMA_CLICKHOUSE_PASSWORD`.
 
 <!-- quickstart:begin -->
-```okkama
+```typescript
 module quickstart;
 
 import "pkg/clickhouse/src/clickhouse" take ClickHouse, Value, ClickHouseError, InsertFailed;
@@ -173,7 +173,7 @@ refused: 0 stored; ClickHouseError.invalid_argument("column id: -1 does not fit 
 
 TLS (a fragment; `File` and `Path` come from `fs/file` and `fs/path`):
 
-```okkama
+```typescript
 let db = ClickHouse(url: "https://clickhouse.example.net:8443", user: "app", password: secret,
     ca: File(path: Path("ca.pem")).text().content());
 ```
