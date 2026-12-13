@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 python3 - <<'PY'
 import re, sys
 readme = open("README.md", encoding="utf-8").read()
-for name, fence, path in (("quickstart", "okkama", "examples/quickstart.ok"),
+for name, fence, path in (("quickstart", r"(?:okkama|typescript)", "examples/quickstart.ok"),
                           ("quickstart-output", "text", "examples/quickstart.out")):
     m = re.search(r"<!-- %s:begin -->\n```%s\n(.*?)```\n<!-- %s:end -->" % (name, fence, name), readme, re.S)
     if not m:
